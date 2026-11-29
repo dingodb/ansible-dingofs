@@ -265,8 +265,28 @@ def log(message):
 
 
 def cri(*args):
-    return json.loads(subprocess.check_output(
-        ["crictl"] + list(args), stderr=subprocess.DEVNULL, timeout=60))
+    proc = subprocess.run(
+        ["crictl"] + list(args),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=60, text=True,
+    )
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(
+            proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+        )
+    return json.loads(proc.stdout)
+
+
+def is_not_found_error(error):
+    if not isinstance(error, subprocess.CalledProcessError):
+        return False
+    combined = "\n".join(part for part in (error.stderr, error.output) if part)
+    for line in combined.splitlines():
+        if re.match(r'^\s*(?:time="[^"]*"\s+)?level=warning\b', line):
+            continue
+        if re.search(r'\bnot found\b|\bno such container\b', line, re.IGNORECASE):
+            return True
+    return False
 
 
 def at_or_below(path, root):
@@ -544,7 +564,18 @@ def check_cri(target, strict=False, ignore_stale=False):
         container_id = container.get("id", "")
         if not container_id:
             raise ValueError("running container has no ID")
-        detail = cri("inspect", "-o", "json", container_id)
+        try:
+            detail = cri("inspect", "-o", "json", container_id)
+        except subprocess.CalledProcessError as error:
+            if not is_not_found_error(error):
+                raise
+            refreshed = cri("ps", "-o", "json", "--state", "Running")
+            if (isinstance(refreshed, dict)
+                    and isinstance(refreshed.get("containers", []), list)
+                    and not any(c.get("id") == container_id for c in refreshed.get("containers", []))):
+                log("NOTE: container %s exited before CRI inspect." % container_id[:13])
+                continue
+            raise
         for state, reference in classify_container_references(
                 detail, target, target_device,
                 target_peers=target_peers, host_rows=host_rows):
@@ -576,8 +607,51 @@ def check_cri(target, strict=False, ignore_stale=False):
 
 
 def ctr(*args):
-    return subprocess.check_output(['ctr'] + list(args), stderr=subprocess.DEVNULL,
-                                   timeout=60, text=True)
+    proc = subprocess.run(
+        ['ctr'] + list(args),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=60, text=True,
+    )
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(
+            proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+        )
+    return proc.stdout
+
+
+def inspect_orphan_ctr_task(runtime_namespace, container_id, pid, target,
+                            target_device, target_peers, host_mount):
+    try:
+        rows = mountinfo('/proc/%s/mountinfo' % pid)
+    except FileNotFoundError:
+        if Path('/proc/%s' % pid).exists():
+            raise ValueError('live orphan ctr task mountinfo is unreadable: ' + container_id)
+        log('NOTE: ctr task %s (pid=%s, runtime_ns=%s) exited before inspection.' % (
+            container_id[:13], pid, runtime_namespace))
+        return [], []
+    live_hits, stale_hits = [], []
+    for row in rows:
+        if target_device is not None and row['device'] == target_device:
+            live_hits.append(
+                '    runtime_ns=%s pod=orphan/%s container=%s [LIVE dev=%s] mount_path_in_ns=%s (orphan ctr task)'
+                % (runtime_namespace, container_id[:13], container_id[:13], row['device'], row['path'])
+            )
+        elif at_or_below(row['path'], target):
+            state, reason = mount_usage(row, rows, pid, target_device, target_peers, host_mount)
+            entry = (
+                '    runtime_ns=%s pod=orphan/%s container=%s [%s %s] mount_path_in_ns=%s (orphan ctr task)'
+                % (runtime_namespace, container_id[:13], container_id[:13], state, reason, row['path'])
+            )
+            (stale_hits if state == 'STALE' else live_hits).append(entry)
+        elif (target_device is None
+              and row.get('fstype', '').startswith('fuse')
+              and row.get('source', '').startswith('DingoFS:')):
+            raise ValueError('orphan ctr task retains a DingoFS mount; cannot correlate an unmounted host path')
+    if not live_hits and not stale_hits:
+        log('WARN: ctr task %s (pid=%s, runtime_ns=%s) has no container metadata (not found); '
+            '/proc/%s/mountinfo holds no reference to %s.'
+            % (container_id[:13], pid, runtime_namespace, pid, target))
+    return live_hits, stale_hits
 
 
 def check_ctr(target, strict=False, ignore_stale=False):
@@ -585,6 +659,7 @@ def check_ctr(target, strict=False, ignore_stale=False):
     target = canonical_host_path(target, host_rows)
     target_device = mounted_device(target)
     target_peers = target_peer_groups_for(host_rows, target, target_device)
+    host_mount = unique_dingofs_mount(host_rows, target, target_device)
     live_hits, stale_hits = [], []
     for runtime_namespace in ctr('namespaces', 'list', '-q').split():
         lines = [line.split() for line in ctr('-n', runtime_namespace, 'tasks', 'list').splitlines() if line.strip()]
@@ -600,7 +675,18 @@ def check_ctr(target, strict=False, ignore_stale=False):
                 raise ValueError('unrecognized ctr task state: ' + state)
             if not re.fullmatch(r'[1-9][0-9]*', pid):
                 raise ValueError('active ctr task has no valid PID')
-            detail = json.loads(ctr('-n', runtime_namespace, 'containers', 'info', container_id))
+            try:
+                detail = json.loads(ctr('-n', runtime_namespace, 'containers', 'info', container_id))
+            except subprocess.CalledProcessError as error:
+                if not is_not_found_error(error):
+                    raise
+                orphan_live, orphan_stale = inspect_orphan_ctr_task(
+                    runtime_namespace, container_id, pid, target,
+                    target_device, target_peers, host_mount,
+                )
+                live_hits.extend(orphan_live)
+                stale_hits.extend(orphan_stale)
+                continue
             labels = detail.get('Labels', detail.get('labels', {})) or {}
             spec = detail.get('Spec', detail.get('spec'))
             if not isinstance(spec, dict):
