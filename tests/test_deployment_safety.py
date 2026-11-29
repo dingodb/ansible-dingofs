@@ -632,9 +632,20 @@ systemctl() {
                          'inspect': {'status': {'mounts': [{'hostPath': '/fixture/data', 'containerPath': '/data'}]}}}
             if mode == 'empty':
                 responses = {'pods': {}, 'ps': {}}
-            binary.write_text('#!' + sys.executable + '\nimport sys,json\nresponses=' + repr(responses)
+            binary.write_text('#!' + sys.executable + '\nimport os,sys,json\nresponses=' + repr(responses)
                               + '\nmode=' + repr(mode) + '\n'
-                              + 'if mode == "query_error" or (mode == "inspect_error" and sys.argv[1] == "inspect"): sys.exit(1)\n'
+                              + 'counter = os.path.join(os.path.dirname(sys.argv[0]), "ps_calls")\n'
+                              + 'if sys.argv[1] == "ps":\n'
+                              + '    n = int(open(counter).read()) if os.path.exists(counter) else 0\n'
+                              + '    open(counter, "w").write(str(n + 1))\n'
+                              + '    if mode == "inspect_exited_not_found" and n >= 1:\n'
+                              + '        print(json.dumps({"containers": []}))\n'
+                              + '        sys.exit(0)\n'
+                              + 'if mode == "query_error" or (mode == "inspect_error" and sys.argv[1] == "inspect"):\n'
+                              + '    sys.exit(1)\n'
+                              + 'if mode in ("inspect_exited_not_found", "inspect_still_running_not_found") and sys.argv[1] == "inspect":\n'
+                              + '    sys.stderr.write("E1129 rpc error: code = NotFound desc = an error occurred when try to find container: not found\\n")\n'
+                              + '    sys.exit(1)\n'
                               + 'print(json.dumps(responses[sys.argv[1]]))\n')
             binary.chmod(0o755)
             # The subprocess fixture also runs on non-Linux controllers.
@@ -659,9 +670,12 @@ systemctl() {
         self.assertEqual(self.run_cri('empty').returncode, 1)
 
     def test_runtime_and_inspect_errors_are_unknown(self):
-        for mode in ['query_error', 'inspect_error']:
+        for mode in ['query_error', 'inspect_error', 'inspect_still_running_not_found']:
             with self.subTest(mode=mode):
                 self.assertEqual(self.run_cri(mode).returncode, 2)
+
+    def test_cri_inspect_exited_container_not_found_is_idle(self):
+        self.assertEqual(self.run_cri('inspect_exited_not_found').returncode, 1)
 
     def test_fuser_error_does_not_become_idle(self):
         source = (REPO / 'roles/common/files/dingofs_mount_usage_check.sh').read_text()

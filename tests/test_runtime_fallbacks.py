@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -134,6 +135,79 @@ class RuntimeFallbackTests(unittest.TestCase):
                     self.code['check_plain_namespaces']('/mnt/public-fs')
                 with patch.dict(self.code, mounted_device=lambda target: '0:10'):
                     self.assertEqual(self.code['check_plain_namespaces']('/mnt/public-fs'), 1)
+
+    def orphan_ctr_backend(self, stderr, container_id='b445b02a35aacff7', pid='113176'):
+        def ctr(*args):
+            if args == ('namespaces', 'list', '-q'):
+                return 'k8s.io\n'
+            if args == ('-n', 'k8s.io', 'tasks', 'list'):
+                return f'TASK PID STATUS\n{container_id} {pid} RUNNING\n'
+            if args == ('-n', 'k8s.io', 'containers', 'info', container_id):
+                raise subprocess.CalledProcessError(1, ['ctr'] + list(args), output='', stderr=stderr)
+            raise AssertionError(args)
+        return ctr
+
+    def test_orphan_ctr_task_not_found_with_clean_mountinfo_is_idle(self):
+        stderr = (
+            'time="2026-11-29T21:53:23+08:00" level=warning msg="DEPRECATION: mirrors"\n'
+            'ctr: container "b445b02a35aacff7" in namespace "k8s.io": not found\n'
+        )
+        rows = [{'device': '8:1', 'path': '/', 'fstype': 'ext4', 'source': '/dev/sda1', 'optional': []}]
+        logs = []
+        with patch.dict(self.code, ctr=self.orphan_ctr_backend(stderr), mountinfo=lambda path: rows, log=logs.append):
+            self.assertEqual(self.code['check_ctr']('/mnt/public-fs'), 0)
+        self.assertTrue(any('WARN: ctr task b445b02a35aac' in msg for msg in logs))
+
+    def test_orphan_ctr_task_not_found_holding_live_or_stale_mount_is_detected(self):
+        stderr = 'ctr: container "b445b02a35aacff7" in namespace "k8s.io": not found\n'
+        live_rows = [{'device': '0:424', 'path': '/root/public', 'fstype': 'fuse.dingofs',
+                      'source': 'DingoFS:dingospeed-public', 'optional': []}]
+        with patch.dict(self.code, ctr=self.orphan_ctr_backend(stderr),
+                        mounted_device=lambda target: '0:424', mountinfo=lambda path: live_rows):
+            self.assertEqual(self.code['check_ctr']('/mnt/public-fs'), 1)
+
+        host_rows = [{'device': '0:424', 'root': '/', 'path': '/mnt/public-fs',
+                      'optional': ['shared:1601'], 'fstype': 'fuse.dingofs',
+                      'source': 'DingoFS:dingospeed-public'}]
+        stale_rows = [{'device': '0:45', 'path': '/mnt/public-fs', 'fstype': 'fuse.dingofs',
+                       'source': 'DingoFS:dingospeed-public', 'optional': []}]
+        with patch.dict(self.code, ctr=self.orphan_ctr_backend(stderr),
+                        host_mountinfo=lambda: host_rows,
+                        mounted_device=lambda target: '0:424',
+                        mountinfo=lambda path: stale_rows,
+                        confirms_disconnect=lambda pid, row, rows: True):
+            self.assertEqual(self.code['check_ctr']('/mnt/public-fs'), 1)
+            self.assertEqual(self.code['check_ctr']('/mnt/public-fs', ignore_stale=True), 0)
+
+        with patch.dict(self.code, ctr=self.orphan_ctr_backend(stderr),
+                        mounted_device=lambda target: None, mountinfo=lambda path: live_rows):
+            with self.assertRaisesRegex(ValueError, 'orphan ctr task retains a DingoFS mount'):
+                self.code['check_ctr']('/mnt/public-fs')
+
+    def test_orphan_ctr_task_exited_process_vs_unreadable_mountinfo(self):
+        stderr = 'ctr: container "b445b02a35aacff7" in namespace "k8s.io": not found\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def mapped(value):
+                value = str(value)
+                return root / value.lstrip('/') if value.startswith('/proc') else Path(value)
+            def missing_mountinfo(path):
+                raise FileNotFoundError(path)
+            with patch.dict(self.code, ctr=self.orphan_ctr_backend(stderr), Path=mapped, mountinfo=missing_mountinfo):
+                self.assertEqual(self.code['check_ctr']('/mnt/public-fs'), 0)
+                (root / 'proc/113176').mkdir(parents=True)
+                with self.assertRaisesRegex(ValueError, 'mountinfo is unreadable'):
+                    self.code['check_ctr']('/mnt/public-fs')
+
+    def test_ctr_containers_info_non_not_found_error_stays_unknown(self):
+        for stderr in [
+            '',
+            'permission denied',
+            'time="2026-11-29T21:53:23+08:00" level=warning msg="not found in cache"\n',
+        ]:
+            with self.subTest(stderr=stderr), patch.dict(self.code, ctr=self.orphan_ctr_backend(stderr)):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.code['check_ctr']('/mnt/public-fs')
 
 
 if __name__ == '__main__':
