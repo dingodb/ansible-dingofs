@@ -165,7 +165,10 @@ dingo_cache_listen_port: 11000
 # MDS addresses (host:port pairs, comma-separated)
 dingo_cache_mds_addrs: "192.168.0.44:16900,192.168.0.44:16901,192.168.0.44:16902,192.168.0.45:16900,192.168.0.45:16901,192.168.0.45:16902,192.168.0.46:16900,192.168.0.46:16901,192.168.0.46:16902"
 dingo_cache_group_name: dingofs-group
-dingo_cache_group_weight: 100
+# Weight calculation mode: capacity (total allocated GiB / unit_gb), disk_count, or static.
+dingo_cache_weight_mode: capacity
+dingo_cache_weight_unit_gb: 100
+dingo_cache_group_weight: 100   # FALLBACK / static value
 
 # --- 09.3 Data disks, capacity and log paths ---
 dingo_cache_data_prefix: "/mnt/disk"
