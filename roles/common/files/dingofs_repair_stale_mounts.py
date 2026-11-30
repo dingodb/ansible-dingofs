@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import posixpath
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -72,12 +73,38 @@ def current_mount(path, fsname):
     return exact[0], rows
 
 
-def run_json(argv, timeout):
-    result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+class CommandError(RuntimeError):
+    """Subprocess invocation failed with captured standard error."""
+    def __init__(self, message, stderr=''):
+        super().__init__(message)
+        self.stderr = stderr
+
+
+def run_cmd(argv, timeout):
+    result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, timeout=timeout)
     if result.returncode:
-        raise RuntimeError('{} failed (exit {})'.format(' '.join(argv[:2]), result.returncode))
-    return json.loads(result.stdout)
+        raise CommandError('{} failed (exit {})'.format(' '.join(argv[:2]), result.returncode),
+                           result.stderr or '')
+    return result.stdout
+
+
+def run_json(argv, timeout):
+    return json.loads(run_cmd(argv, timeout))
+
+
+def is_not_found_error(stderr):
+    lines = [line for line in (stderr or '').splitlines() if 'level=warning' not in line.lower()]
+    text = '\n'.join(lines).lower()
+    return 'not found' in text or 'does not exist' in text
+
+
+def select_runtime():
+    if shutil.which('crictl'):
+        return 'crictl'
+    if shutil.which('ctr'):
+        return 'ctr'
+    raise RuntimeError('neither crictl nor ctr is available')
 
 
 def probe_path(path, read_directory=False, source_path=False):
@@ -112,7 +139,78 @@ def require_readable(path, device, source_path=False):
     return result
 
 
-def container_targets(pod_filter, all_namespaces):
+def ctr_tasks(namespace='k8s.io'):
+    namespaces = run_cmd(['ctr', 'namespaces', 'list', '-q'], 10).split()
+    if namespace not in namespaces:
+        return {}
+    lines = [line.split() for line in run_cmd(['ctr', '-n', namespace, 'tasks', 'list'], 10).splitlines() if line.strip()]
+    if not lines or lines[0][:3] != ['TASK', 'PID', 'STATUS']:
+        raise ValueError('unrecognized ctr task list for ' + namespace)
+    tasks = {}
+    for row in lines[1:]:
+        if len(row) != 3:
+            raise ValueError('invalid ctr task row')
+        tasks[row[0]] = (row[1], row[2])
+    return tasks
+
+
+def ctr_container_info(container_id, namespace='k8s.io'):
+    try:
+        return run_json(['ctr', '-n', namespace, 'containers', 'info', container_id], 10)
+    except CommandError as error:
+        if is_not_found_error(error.stderr):
+            return None
+        raise
+
+
+def ctr_targets(pod_filter, all_namespaces):
+    for cid, (pid, state) in ctr_tasks('k8s.io').items():
+        if state != 'RUNNING' or not re.fullmatch(r'[1-9][0-9]*', pid):
+            continue
+        detail = ctr_container_info(cid, 'k8s.io')
+        if detail is None:
+            continue
+        labels = detail.get('Labels') or detail.get('labels') or {}
+        spec = detail.get('Spec') or detail.get('spec')
+        if not isinstance(spec, dict):
+            raise ValueError('ctr container OCI spec is unavailable for ' + cid)
+        annotations = spec.get('annotations') or {}
+        kind = labels.get('io.cri-containerd.kind') or annotations.get('io.kubernetes.cri.container-type') or ''
+        if kind == 'sandbox':
+            continue
+        namespace = labels.get('io.kubernetes.pod.namespace') or annotations.get('io.kubernetes.cri.sandbox-namespace') or ''
+        pod_name = labels.get('io.kubernetes.pod.name') or annotations.get('io.kubernetes.cri.sandbox-name') or ''
+        container_name = labels.get('io.kubernetes.container.name') or annotations.get('io.kubernetes.cri.container-name') or cid[:12]
+        if not namespace or not pod_name:
+            if kind == 'container':
+                raise ValueError('ctr container missing Kubernetes pod metadata: ' + cid)
+            continue
+        pod = namespace + '/' + pod_name
+        if pod_filter and pod != pod_filter:
+            continue
+        if not all_namespaces and not namespace.startswith('cci'):
+            continue
+        yield cid, pod, container_name
+
+
+def ctr_container_mounts(container_id):
+    pid, state = ctr_tasks('k8s.io').get(container_id, ('', ''))
+    if state != 'RUNNING' or not re.fullmatch(r'[1-9][0-9]*', pid):
+        raise ValueError('container identity changed during inspection')
+    detail = ctr_container_info(container_id, 'k8s.io')
+    if detail is None:
+        raise ValueError('container identity changed during inspection')
+    detail_id = detail.get('ID') or detail.get('id')
+    if detail_id and detail_id != container_id:
+        raise ValueError('container identity changed during inspection')
+    spec = detail.get('Spec') or detail.get('spec')
+    if not isinstance(spec, dict) or not isinstance(spec.get('mounts'), list):
+        raise ValueError('ctr container OCI mounts are unavailable')
+    pairs = [(mount.get('source'), mount.get('destination')) for mount in spec['mounts']]
+    return int(pid), pairs
+
+
+def crictl_targets(pod_filter, all_namespaces):
     pods = run_json(['crictl', 'pods', '-o', 'json'], 10)
     containers = run_json(['crictl', 'ps', '--state', 'Running', '-o', 'json'], 10)
     for payload, key in ((pods, 'items'), (containers, 'containers')):
@@ -129,7 +227,7 @@ def container_targets(pod_filter, all_namespaces):
         yield container['id'], pod, container['metadata']['name']
 
 
-def container_mounts(container_id):
+def crictl_container_mounts(container_id):
     detail = run_json(['crictl', 'inspect', '-o', 'json', container_id], 10)
     if detail['status']['id'] != container_id or detail['status']['state'] != 'CONTAINER_RUNNING':
         raise ValueError('container identity changed during inspection')
@@ -137,6 +235,18 @@ def container_mounts(container_id):
     pairs = [(mount.get('hostPath') or mount.get('source'),
               mount.get('containerPath') or mount.get('destination')) for mount in mounts]
     return int(detail['info']['pid']), pairs
+
+
+def container_targets(pod_filter, all_namespaces):
+    if select_runtime() == 'crictl':
+        return crictl_targets(pod_filter, all_namespaces)
+    return ctr_targets(pod_filter, all_namespaces)
+
+
+def container_mounts(container_id):
+    if select_runtime() == 'crictl':
+        return crictl_container_mounts(container_id)
+    return ctr_container_mounts(container_id)
 
 
 def process_start(process):
@@ -379,7 +489,7 @@ def apply_repair(container_id, plan):
             raise ValueError('host mount changed before repair')
         pid, pairs = container_mounts(container_id)
         if pid != plan.pid or (plan.source, plan.destination) not in pairs:
-            raise ValueError('CRI container or hostPath changed before repair')
+            raise ValueError('container or hostPath changed before repair')
         report, current = inspect_reference(host, rows, plan.pid, plan.source, plan.destination)
         if current != plan:
             raise ValueError(report.get('reason', 'container mount changed before repair'))

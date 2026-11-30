@@ -189,6 +189,106 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn('--apply requires --pod', json.loads(out.getvalue())['error'])
 
+    def test_select_runtime_prefers_crictl_and_falls_back_to_ctr(self):
+        with patch.object(repair.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name):
+            self.assertEqual(repair.select_runtime(), 'crictl')
+        with patch.object(repair.shutil, 'which', side_effect=lambda name: '/usr/bin/ctr' if name == 'ctr' else None):
+            self.assertEqual(repair.select_runtime(), 'ctr')
+        with patch.object(repair.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'neither crictl nor ctr'):
+                repair.select_runtime()
+
+    def test_ctr_fallback_lists_cci_containers_skips_sandboxes_and_orphans_and_fails_closed(self):
+        warn = 'level=warning msg="DEPRECATION: mirrors property deprecated"\n'
+        tasks_out = (
+            'TASK                                                                PID        STATUS\n'
+            'sandbox-1                                                           1001       RUNNING\n'
+            'cci-worker-1                                                        1002       RUNNING\n'
+            'sys-kube-1                                                          1003       RUNNING\n'
+            'orphan-pause-1                                                      1004       RUNNING\n'
+            'stopped-1                                                           -          STOPPED\n'
+        )
+        details = {
+            'sandbox-1': {
+                'ID': 'sandbox-1',
+                'Labels': {
+                    'io.cri-containerd.kind': 'sandbox',
+                    'io.kubernetes.pod.namespace': 'cci-ns',
+                    'io.kubernetes.pod.name': 'pod-1',
+                },
+                'Spec': {'annotations': {'io.kubernetes.cri.container-type': 'sandbox'}, 'mounts': []},
+            },
+            'cci-worker-1': {
+                'ID': 'cci-worker-1',
+                'Labels': {
+                    'io.cri-containerd.kind': 'container',
+                    'io.kubernetes.pod.namespace': 'cci-ns',
+                    'io.kubernetes.pod.name': 'pod-1',
+                    'io.kubernetes.container.name': 'pytorch',
+                },
+                'Spec': {
+                    'annotations': {},
+                    'mounts': [{'source': '/mnt/public-fs', 'destination': '/root/public', 'type': 'bind'}],
+                },
+            },
+            'sys-kube-1': {
+                'ID': 'sys-kube-1',
+                'Labels': {'io.cri-containerd.kind': 'container'},
+                'Spec': {
+                    'annotations': {
+                        'io.kubernetes.cri.container-type': 'container',
+                        'io.kubernetes.cri.sandbox-namespace': 'kube-system',
+                        'io.kubernetes.cri.sandbox-name': 'coredns',
+                        'io.kubernetes.cri.container-name': 'coredns',
+                    },
+                    'mounts': [],
+                },
+            },
+        }
+
+        def fake_run(argv, stdout=None, stderr=None, text=None, timeout=None):
+            if argv[:3] == ['ctr', 'namespaces', 'list']:
+                return subprocess.CompletedProcess(argv, 0, 'k8s.io\ndefault\n', warn)
+            if argv[:4] == ['ctr', '-n', 'k8s.io', 'tasks']:
+                return subprocess.CompletedProcess(argv, 0, tasks_out, warn)
+            if argv[:5] == ['ctr', '-n', 'k8s.io', 'containers', 'info']:
+                cid = argv[5]
+                if cid == 'orphan-pause-1':
+                    return subprocess.CompletedProcess(
+                        argv, 1, '', warn + 'ctr: container "orphan-pause-1" in namespace "k8s.io": not found\n'
+                    )
+                if cid == 'err-1':
+                    return subprocess.CompletedProcess(argv, 1, '', warn + 'ctr: permission denied\n')
+                return subprocess.CompletedProcess(argv, 0, json.dumps(details[cid]), warn)
+            raise AssertionError('unexpected argv: %r' % (argv,))
+
+        with patch.object(repair.shutil, 'which', side_effect=lambda name: '/usr/bin/ctr' if name == 'ctr' else None), \
+                patch.object(repair.subprocess, 'run', side_effect=fake_run):
+            self.assertEqual(
+                list(repair.container_targets(None, False)),
+                [('cci-worker-1', 'cci-ns/pod-1', 'pytorch')],
+            )
+            self.assertEqual(
+                list(repair.container_targets('kube-system/coredns', True)),
+                [('sys-kube-1', 'kube-system/coredns', 'coredns')],
+            )
+            self.assertEqual(
+                repair.container_mounts('cci-worker-1'),
+                (1002, [('/mnt/public-fs', '/root/public')]),
+            )
+            with self.assertRaisesRegex(ValueError, 'identity changed'):
+                repair.container_mounts('stopped-1')
+            with self.assertRaisesRegex(ValueError, 'identity changed'):
+                repair.container_mounts('orphan-pause-1')
+            with self.assertRaisesRegex(repair.CommandError, 'failed'):
+                repair.ctr_container_info('err-1')
+
+        details['cci-worker-1']['Labels'].pop('io.kubernetes.pod.namespace')
+        with patch.object(repair.shutil, 'which', side_effect=lambda name: '/usr/bin/ctr' if name == 'ctr' else None), \
+                patch.object(repair.subprocess, 'run', side_effect=fake_run):
+            with self.assertRaisesRegex(ValueError, 'missing Kubernetes pod metadata'):
+                list(repair.container_targets(None, False))
+
 
 @unittest.skipUnless(shutil.which('ansible-playbook'), 'requires Ansible')
 class RepairPlaybookTests(unittest.TestCase):
