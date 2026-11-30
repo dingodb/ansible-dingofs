@@ -81,6 +81,24 @@
     mode: "0755"
   when: _dingo_clients_has_targets | default(true) | bool
 
+- name: Ensure libexec directory exists for client hot-upgrade helper
+  file:
+    path: "{{ (dingo_client_hot_upgrade_helper | default('/usr/local/libexec/dingofs/dingofs_hot_upgrade.py')) | dirname }}"
+    state: directory
+    mode: "0755"
+  when:
+    - _dingo_clients_has_targets | default(true) | bool
+    - dingo_client_hot_upgrade | default(false) | bool
+
+- name: Install zero-downtime FUSE hot-upgrade helper
+  copy:
+    src: "{{ role_path }}/../common/files/dingofs_hot_upgrade.py"
+    dest: "{{ dingo_client_hot_upgrade_helper | default('/usr/local/libexec/dingofs/dingofs_hot_upgrade.py') }}"
+    mode: "0755"
+  when:
+    - _dingo_clients_has_targets | default(true) | bool
+    - dingo_client_hot_upgrade | default(false) | bool
+
 - name: Update the standalone restart checker for manual use
   template:
     src: dingofs_restart_check.sh.j2

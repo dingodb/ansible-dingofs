@@ -8,6 +8,13 @@ g_mdsaddr="{{ dingo_client_mds_addrs }}"
 g_cache_group="{{ dingo_client_cache_group }}"
 g_port="{{ dingo_client_port }}"
 g_log="{{ dingo_client_log_dir }}"
+if [ -d "{{ dingo_client_base_dir }}/lib" ]; then
+    export LD_LIBRARY_PATH="{{ dingo_client_base_dir }}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+{% set _raw_svc = (dingo_client_service_name | default('dingofs-mount-' ~ dingo_client_fsname)) %}
+{% set _svc_name = _raw_svc[:-8] if _raw_svc.endswith('.service') else _raw_svc %}
+_dingo_mode="${1:-}"
+_dingo_pidfile="${2:-/run/dingofs/{{ _svc_name }}.pid}"
 
 echo "Log path is configured to: $g_log"
 
@@ -17,9 +24,18 @@ if [ ! -d "${g_mnt}" ]; then
     mkdir -p "${g_mnt}"
 fi
 
+# Skip pre-unmount during FUSE fd-handover spawn or authorized cutover start.
+_skip_pre_unmount=false
+if [ "${_dingo_mode}" = "--handover-spawn" ]; then
+    _skip_pre_unmount=true
+elif [ "${_dingo_mode}" = "--daemon-pidfile" ] && [ -f "/run/dingofs/allow-start-handover-{{ _svc_name }}" ]; then
+    rm -f "/run/dingofs/allow-start-handover-{{ _svc_name }}"
+    _skip_pre_unmount=true
+fi
+
 # An existing mount must detach normally. A busy or stale mount requires
 # operator recovery before this service can create another mount at the path.
-if mountpoint -q "${g_mnt}" 2>/dev/null; then
+if [ "${_skip_pre_unmount}" != "true" ] && mountpoint -q "${g_mnt}" 2>/dev/null; then
 {% if dingo_client_mount_check_enabled | default(true) | bool %}
     if ! bash "{{ dingo_client_mount_check_script | default('/root/dingofs/script/check/dingofs_mount_usage_check.sh') }}" "${g_mnt}" --dry-run{{ ' --strict' if dingo_client_mount_check_strict | default(false) | bool else '' }}; then
         echo "Mount usage is busy or unknown; refusing automatic remount" >&2
@@ -34,6 +50,7 @@ fi
 
 # CLI mountpoint rows contain an exact host:port:path field. Match that field,
 # not a substring of a different path, hostname, client ID or filesystem name.
+if [ "${_skip_pre_unmount}" != "true" ]; then
 if ! mountpoints=$("${g_dingo}" fs mountpoint --mdsaddr="${g_mdsaddr}"); then
     printf '%s\n' "$mountpoints" >&2
     echo "Cannot query registered mountpoints; refusing automatic remount" >&2
@@ -62,6 +79,7 @@ else
         exit 1
     fi
 fi
+fi
 
 # NUMA binding: constrain process CPUs and set its default memory policy before
 # initialization. Preferred memory may spill; explicit per-buffer policies can
@@ -76,6 +94,7 @@ fi
 # Both commands sit on the same continued line on purpose: Ansible trims the
 # newline right after a template tag, so an if-block here would glue the lines
 # together without a working backslash continuation.
+run_dingo_client() {
 LD_PRELOAD={{ dingo_client_ld_preload }} \
     {{ (_numactl ~ ' ') if (_numactl | length) > 0 else '' }}${g_fuse} "mds://${g_mdsaddr}/${g_fsname}" "${g_mnt}" \
     --log_dir=${g_log} \
@@ -104,3 +123,30 @@ LD_PRELOAD={{ dingo_client_ld_preload }} \
     --buffer_pool_mb={{ dingo_client_buffer_pool_mb | default(1024) }} \
     --rdma_max_inflight_rpcs={{ dingo_client_rdma_max_inflight_rpcs | default(256) }} \
     --rdma_max_connections={{ dingo_client_rdma_max_connections | default(128) }}{% endif %}
+
+}
+
+if [ "${_dingo_mode}" = "--handover-spawn" ]; then
+    mkdir -p "${g_log}"
+    run_dingo_client >>"${g_log}/hot-upgrade-stdout.log" 2>&1 </dev/null &
+    echo $!
+    exit 0
+fi
+
+if [ "${_dingo_mode}" = "--daemon-pidfile" ]; then
+    mkdir -p "$(dirname "${_dingo_pidfile}")" "${g_log}"
+    run_dingo_client >>"${g_log}/hot-upgrade-stdout.log" 2>&1 </dev/null &
+    _child=$!
+    for _i in $(seq 1 300); do
+        if [ -r "${g_mnt}/.stats" ] && grep -qE "^pid *: *${_child}$" "${g_mnt}/.stats" 2>/dev/null; then
+            printf '%s\n' "${_child}" > "${_dingo_pidfile}.tmp"
+            mv -f "${_dingo_pidfile}.tmp" "${_dingo_pidfile}"
+            exit 0
+        fi
+        kill -0 "${_child}" 2>/dev/null || exit 1
+        sleep 0.1
+    done
+    exit 1
+fi
+
+run_dingo_client

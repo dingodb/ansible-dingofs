@@ -1,0 +1,424 @@
+"""Unit and Ansible task integration tests for opt-in FUSE hot upgrade (#96)."""
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+import yaml
+
+REPO = Path(__file__).resolve().parents[1]
+HELPER_PATH = REPO / "roles/common/files/dingofs_hot_upgrade.py"
+
+spec = importlib.util.spec_from_file_location("dingofs_hot_upgrade", HELPER_PATH)
+hotupg = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hotupg)
+
+
+class HotUpgradePreflightAndMonitorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.base = self.root / "client"
+        (self.base / "bin").mkdir(parents=True)
+        self.mount = self.root / "mnt"
+        self.mount.mkdir()
+        self.proc = self.root / "proc"
+        self.proc.mkdir()
+        (self.proc / "meminfo").write_text("MemTotal:       65536000 kB\nMemAvailable:   32768000 kB\n")
+
+        # Create real UDS socket for stat.S_ISSOCK check (short /tmp path for macOS 104B sun_path limit)
+        sock_fd, sock_name = tempfile.mkstemp(prefix="dfhu-", suffix=".sock", dir="/tmp")
+        os.close(sock_fd)
+        os.unlink(sock_name)
+        self.sock_path = Path(sock_name)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(str(self.sock_path))
+        self.addCleanup(self._cleanup_sock)
+
+        self.old_pid = 4242
+        self.old_bin = self.root / "old-dingo-client"
+        self.new_bin = self.base / "bin/dingo-client"
+        self.cli_bin = self.base / "bin/dingo"
+        self.cli_bin.write_text("#!/bin/sh\nexit 0\n")
+        self.cli_bin.chmod(0o755)
+
+        v52_payload = (
+            b"ELF-FAKE\0fuse_hotupgrade_drain_timeout_ms\0dingo-client-state.json\0"
+            b"send tgkill SIGHUP to legacy sigwait thread\0"
+        )
+        self.old_bin.write_bytes(v52_payload)
+        self.new_bin.write_bytes(v52_payload)
+
+        self.launcher = self.base / "dingofs-mount.sh"
+        self.launcher.write_text(
+            '#!/usr/bin/env bash\n'
+            f'g_dingo="{self.cli_bin}"\n'
+            f'g_fuse="{self.new_bin}"\n'
+            f'g_mnt="{self.mount}"\n'
+            'g_fsname="alayanew"\n'
+            'g_mdsaddr="10.0.0.1:7400"\n'
+            'g_port="12000"\n'
+            f'g_log="{self.root}/logs"\n'
+            'LD_PRELOAD=/usr/local/lib/libjemalloc.so.2 \\\n'
+            '    numactl --cpunodebind=0 --preferred=0 ${g_fuse} "mds://${g_mdsaddr}/${g_fsname}" "${g_mnt}" \\\n'
+            '    --cache_store=none \\\n'
+            '    --vfs_read_buffer_total_mb=256 \\\n'
+            '    --vfs_write_buffer_total_mb=256 \\\n'
+            '    --vfs_compact_buffer_total_mb=128 \\\n'
+            '    --buffer_pool_mb=64\n'
+        )
+        self.launcher.chmod(0o755)
+
+        self._make_proc_entry(
+            self.old_pid,
+            self.old_bin,
+            [str(self.new_bin), "mds://10.0.0.1:7400/alayanew", str(self.mount), "--cache_store=none"],
+            {"HOME": "/root"},
+        )
+        self.old_version = "v5.2, ci/cd build-v5.2:955d5b0 + release"
+        self.new_version = "v5.2, ci/cd build-v5.2:hotupg + release"
+        self.mds_ok = True
+        self.unit_type = "simple"
+        self.active_state = "active"
+
+    def _cleanup_sock(self):
+        self.sock.close()
+        self.sock_path.unlink(missing_ok=True)
+
+    def _make_proc_entry(self, pid, exe_target, argv, env, legacy_sigwait=False):
+        pdir = self.proc / str(pid)
+        if pdir.exists():
+            shutil.rmtree(pdir)
+        (pdir / "task" / str(pid)).mkdir(parents=True)
+        (pdir / "exe").symlink_to(exe_target)
+        (pdir / "cmdline").write_bytes(("\0".join(argv) + "\0").encode())
+        (pdir / "environ").write_bytes(("\0".join(f"{k}={v}" for k, v in env.items()) + "\0").encode())
+        (pdir / "task" / str(pid) / "status").write_text("SigBlk:\t0000000000000001\nSigCgt:\t0000000000000001\n")
+        (pdir / "task" / str(pid) / "syscall").write_text("202 0x0\n")
+        if legacy_sigwait:
+            nr = hotupg.RT_SIGTIMEDWAIT_NR.get(os.uname().machine, 128)
+            hotupg.RT_SIGTIMEDWAIT_NR[os.uname().machine] = nr
+            t1 = pdir / "task" / str(pid + 1)
+            t2 = pdir / "task" / str(pid + 2)
+            t1.mkdir()
+            t2.mkdir()
+            # Pre-main bvar_sampler: SIGHUP unmasked
+            (t1 / "status").write_text("SigBlk:\t0000000000000000\nSigCgt:\t0000000000000001\n")
+            (t1 / "syscall").write_text("35 0x0\n")
+            # Legacy graceful_signal_thread in sigwait
+            (t2 / "status").write_text("SigBlk:\t0000000000000000\nSigCgt:\t0000000000000001\n")
+            (t2 / "syscall").write_text(f"{nr} 0x0\n")
+
+    def fake_runner(self, argv, timeout=10, env=None):
+        cmd = [str(x) for x in argv]
+        if cmd[0] == "systemctl" and cmd[1] == "show":
+            out = (
+                f"Type={self.unit_type}\nActiveState={self.active_state}\nSubState=running\n"
+                f"MainPID={self.old_pid}\nLoadState=loaded\nFragmentPath=/etc/systemd/system/dingofs-mount-alayanew.service\n"
+            )
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        if cmd[0] == "findmnt":
+            out = json.dumps({"filesystems": [{"id": 77, "fstype": "fuse.dingofs", "source": "DingoFS:alayanew"}]})
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        if len(cmd) == 2 and cmd[1] == "--version":
+            ver = self.old_version if "proc" in cmd[0] else self.new_version
+            return subprocess.CompletedProcess(cmd, 1, ver + "\n", "")
+        if cmd[1:3] == ["fs", "mountpoint"]:
+            return subprocess.CompletedProcess(cmd, 0 if self.mds_ok else 1, "ok\n", "mds down\n")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    def fake_mount_prober(self, mp, timeout=3.0):
+        stats = (
+            f'pid : {self.old_pid}\n'
+            f'fd_comm_path : "{self.sock_path}"\n'
+            f'dingo_version : "v5.2-955d5b0"\n'
+        )
+        return {"st_dev": 120, "st_ino": 1, "f_blocks": 1000, "stats_text": stats}, None
+
+    def run_pf(self, **overrides):
+        kwargs = dict(
+            unit="dingofs-mount-alayanew",
+            base_dir=self.base,
+            mount_point=self.mount,
+            fsname="alayanew",
+            mds_addrs="10.0.0.1:7400",
+            proc=self.proc,
+            runner=self.fake_runner,
+            mount_prober=self.fake_mount_prober,
+        )
+        kwargs.update(overrides)
+        return hotupg.preflight(**kwargs)
+
+    def test_preflight_accepts_compatible_v5_2_mount(self):
+        res = self.run_pf()
+        self.assertTrue(res["eligible"], res)
+        self.assertEqual(res["mode"], "cutover_from_simple")
+        self.unit_type = "forking"
+        res2 = self.run_pf()
+        self.assertTrue(res2["eligible"], res2)
+        self.assertEqual(res2["mode"], "reload")
+        # Inside ExecReload, systemd reports ActiveState=reloading
+        self.active_state = "reloading"
+        self.assertFalse(self.run_pf(allow_reloading=False)["eligible"])
+        self.assertTrue(self.run_pf(allow_reloading=True)["eligible"])
+
+    def test_preflight_rejects_v5_1_even_when_fd_comm_path_exists(self):
+        # v5.1 also exposed fd_comm_path in .stats, so both ELF marker and version series must gate it.
+        self.old_version = "v5.1, ci/cd build-v5.1:abcdef0 + release"
+        res = self.run_pf()
+        self.assertFalse(res["eligible"])
+        self.assertIn("old_version_unsupported", res["reason"])
+
+        self.old_version = "v5.2, ci/cd build-v5.2:955d5b0 + release"
+        self.old_bin.write_bytes(b"ELF-V51-EARLY-NO-DRAIN-MARKER")
+        res2 = self.run_pf()
+        self.assertFalse(res2["eligible"])
+        self.assertEqual(res2["reason"], "old_binary_missing_v5_2_handover_protocol")
+
+    def test_preflight_blocks_unpatched_candidate_against_legacy_sigwait_old_process(self):
+        self._make_proc_entry(
+            self.old_pid,
+            self.old_bin,
+            [str(self.new_bin), "mds://10.0.0.1:7400/alayanew", str(self.mount), "--cache_store=none"],
+            {"HOME": "/root"},
+            legacy_sigwait=True,
+        )
+        # Candidate WITH tgkill fix succeeds
+        self.assertTrue(self.run_pf()["eligible"])
+        # Unpatched v5.2-955d5b0 candidate WITHOUT tgkill fix is rejected before killing old_pid!
+        self.new_bin.write_bytes(b"ELF\0fuse_hotupgrade_drain_timeout_ms\0dingo-client-state.json\0")
+        res = self.run_pf()
+        self.assertFalse(res["eligible"])
+        self.assertEqual(res["reason"], "candidate_missing_sighup_tgkill_fix_for_legacy_v5_2")
+
+    def test_preflight_rejects_topology_mds_and_memory_hazards(self):
+        res_mds_mismatch = self.run_pf(mds_addrs="10.0.0.9:7400")
+        self.assertFalse(res_mds_mismatch["eligible"])
+        self.assertIn("mds_addrs_mismatch", res_mds_mismatch["reason"])
+
+        self.mds_ok = False
+        res_mds_down = self.run_pf()
+        self.assertFalse(res_mds_down["eligible"])
+        self.assertIn("mds_unhealthy", res_mds_down["reason"])
+        self.mds_ok = True
+
+        res_mem = self.run_pf(min_free_mb=999999)
+        self.assertFalse(res_mem["eligible"])
+        self.assertIn("insufficient_memory_mb", res_mem["reason"])
+
+    def test_monitor_handover_distinguishes_knack_from_success_and_post_checkpoint_fault(self):
+        # Case 1: Pre-checkpoint kNack (new dead, old alive & serving same st_dev)
+        with unittest.mock.patch.object(hotupg, "process_alive", side_effect=lambda pid: pid == 100):
+            outcome, _ = hotupg.monitor_handover(
+                mount_point=str(self.mount),
+                old_pid=100,
+                new_pid=200,
+                expected_st_dev=120,
+                timeout_s=1.0,
+                mount_prober=lambda mp, timeout=2.0: (
+                    {"st_dev": 120, "stats_text": f'pid : 100\nfd_comm_path : "{self.sock_path}"\n'},
+                    None,
+                ),
+            )
+            self.assertEqual(outcome, "aborted_resumed_old")
+
+        # Case 2: Post-checkpoint double fault (both dead)
+        with unittest.mock.patch.object(hotupg, "process_alive", return_value=False):
+            outcome, _ = hotupg.monitor_handover(
+                mount_point=str(self.mount),
+                old_pid=100,
+                new_pid=200,
+                expected_st_dev=120,
+                timeout_s=1.0,
+                mount_prober=lambda mp, timeout=2.0: (None, "ENOTCONN"),
+            )
+            self.assertEqual(outcome, "post_checkpoint_failed")
+
+        # Case 3: Success (new alive & serving .stats on identical st_dev)
+        with unittest.mock.patch.object(hotupg, "process_alive", side_effect=lambda pid: pid == 200):
+            outcome, detail = hotupg.monitor_handover(
+                mount_point=str(self.mount),
+                old_pid=100,
+                new_pid=200,
+                expected_st_dev=120,
+                timeout_s=1.0,
+                mount_prober=lambda mp, timeout=2.0: (
+                    {"st_dev": 120, "stats_text": f'pid : 200\nfd_comm_path : "{self.sock_path}"\n'},
+                    None,
+                ),
+            )
+            self.assertEqual(outcome, "completed")
+            self.assertEqual(detail["new_pid"], 200)
+
+
+@unittest.skipUnless(shutil.which("ansible-playbook"), "requires Ansible")
+class HotUpgradeAnsibleIntegrationTests(unittest.TestCase):
+    def test_upgrade_playbook_tasks_handle_hot_upgrade_outcomes_on_busy_mount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            library = root / "library"
+            library.mkdir()
+            systemd_events = root / "systemd_events"
+            (library / "systemd.py").write_text(
+                "from ansible.module_utils.basic import AnsibleModule\n"
+                "import os\n"
+                "m = AnsibleModule(argument_spec=dict(name=dict(), state=dict()))\n"
+                "with open(os.environ['SYSTEMD_EVENTS'], 'a') as f:\n"
+                "    f.write(m.params['name'] + '\\n')\n"
+                "m.exit_json(changed=True)\n"
+            )
+            fakebin = root / "fakebin"
+            fakebin.mkdir()
+            checker = root / "check_busy.sh"
+            checker.write_text("#!/bin/sh\necho 'BUSY pod=gpu-train-0'\nexit 1\n")
+            checker.chmod(0o755)
+            findmnt = fakebin / "findmnt"
+            findmnt.write_text(
+                "#!" + sys.executable + "\n"
+                "import json\n"
+                "print(json.dumps({'filesystems': [{'fstype': 'fuse.dingofs', 'source': 'DingoFS:alayanew'}]}))\n"
+            )
+            findmnt.chmod(0o755)
+
+            fake_helper = root / "fake_hot_upgrade.py"
+            mode_file = root / "helper_mode"
+            helper_calls = root / "helper_calls"
+            fake_helper.write_text(
+                "#!" + sys.executable + "\n"
+                "import json, pathlib, sys\n"
+                f"pathlib.Path({str(helper_calls)!r}).open('a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                f"mode = pathlib.Path({str(mode_file)!r}).read_text().strip()\n"
+                "if mode == 'ok':\n"
+                "    print(json.dumps({'status': 'completed', 'old_pid': 11, 'new_pid': 22, 'st_dev': 120}))\n"
+                "    sys.exit(0)\n"
+                "if mode == 'ineligible':\n"
+                "    print(json.dumps({'eligible': False, 'status': 'ineligible', 'reason': 'old_version_unsupported:v5.1'}))\n"
+                "    sys.exit(3)\n"
+                "if mode == 'knack':\n"
+                "    print(json.dumps({'status': 'aborted_resumed_old', 'old_pid': 11}))\n"
+                "    sys.exit(10)\n"
+                "print(json.dumps({'status': 'post_checkpoint_failed', 'old_pid': 11}))\n"
+                "sys.exit(20)\n"
+            )
+            fake_helper.chmod(0o755)
+
+            base = root / "alayanew"
+            (base / "bin").mkdir(parents=True)
+            (base / "bin/dingo-client").write_text("old-bin")
+            candidate = root / "candidate-bin"
+            candidate.write_text("new-bin-1")
+
+            client = dict(fsname="alayanew", base_dir=str(base), mount_point=str(base / "mnt"))
+            variables = dict(
+                ansible_connection="local",
+                ansible_become=False,
+                ansible_python_interpreter=sys.executable,
+                dingo_client_upgrade_bin_src=str(candidate),
+                dingo_client_mount_check_script=str(checker),
+                dingo_client_upgrade_dry_run=False,
+                dingo_client_hot_upgrade=True,
+                dingo_client_hot_upgrade_helper=str(fake_helper),
+            )
+            play = [
+                {
+                    "hosts": "localhost",
+                    "gather_facts": False,
+                    "vars": variables,
+                    "environment": {
+                        "PATH": str(fakebin) + ":" + os.environ["PATH"],
+                        "SYSTEMD_EVENTS": str(systemd_events),
+                    },
+                    "tasks": [
+                        {
+                            "include_tasks": str(REPO / "roles/dingo_client_upgrade/tasks/upgrade_instance.yml"),
+                            "vars": {"client_instance": client},
+                        }
+                    ],
+                }
+            ]
+            play_path = root / "play.yml"
+            play_path.write_text(yaml.safe_dump(play))
+            env = dict(
+                os.environ,
+                ANSIBLE_CONFIG=str(REPO / "ansible.cfg"),
+                ANSIBLE_LIBRARY=os.pathsep.join((str(library), str(REPO / "library"))),
+            )
+
+            # 1. Eligible busy mount -> hot upgrade succeeds, clears .restart-required, NO cold systemctl restart!
+            mode_file.write_text("ok\n")
+            res_ok = subprocess.run(
+                ["ansible-playbook", "-i", "localhost,", str(play_path)],
+                cwd=REPO,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+            self.assertEqual((base / "bin/dingo-client").read_text(), "new-bin-1")
+            self.assertEqual((base / "bin/dingo-client.bak").read_text(), "old-bin")
+            self.assertFalse((base / ".restart-required").exists())
+            self.assertFalse(systemd_events.exists())
+
+            # 2. Ineligible (v5.1) -> rejected before handover, preserves .restart-required on busy mount
+            candidate.write_text("new-bin-2")
+            mode_file.write_text("ineligible\n")
+            res_inelig = subprocess.run(
+                ["ansible-playbook", "-i", "localhost,", str(play_path)],
+                cwd=REPO,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res_inelig.returncode, 0, res_inelig.stdout + res_inelig.stderr)
+            self.assertTrue((base / ".restart-required").exists())
+            self.assertFalse(systemd_events.exists())
+
+            # With require_eligible=true, ineligible fails explicitly
+            res_strict = subprocess.run(
+                ["ansible-playbook", "-i", "localhost,", str(play_path), "-e", "dingo_client_hot_upgrade_require_eligible=true"],
+                cwd=REPO,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(res_strict.returncode, 0)
+
+            # 3. Pre-checkpoint kNack -> safe abort, keeps .restart-required
+            mode_file.write_text("knack\n")
+            res_knack = subprocess.run(
+                ["ansible-playbook", "-i", "localhost,", str(play_path)],
+                cwd=REPO,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res_knack.returncode, 0, res_knack.stdout + res_knack.stderr)
+            self.assertTrue((base / ".restart-required").exists())
+
+            # 4. Post-checkpoint failure -> MUST fail loudly to halt serial batch rollout!
+            mode_file.write_text("post_fail\n")
+            res_post_fail = subprocess.run(
+                ["ansible-playbook", "-i", "localhost,", str(play_path)],
+                cwd=REPO,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(res_post_fail.returncode, 0)
+            self.assertIn("CRITICAL: Hot upgrade failed after checkpoint", res_post_fail.stdout + res_post_fail.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

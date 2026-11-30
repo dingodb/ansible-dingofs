@@ -181,3 +181,15 @@ dingo_client_stage_when_busy: true
 # Normal OOM eligibility avoids making a large FUSE process unkillable.
 # Sites may tune this explicitly; -1000 disables OOM killing entirely.
 dingo_client_oom_score_adjust: 0
+
+# --- Opt-in zero-downtime FUSE hot upgrade (fd handover, v5.2+) ---
+# false (default) = preserve existing cold-restart / busy-defer behavior.
+# true            = run pre-flight gates and hand over /dev/fuse in-place on
+#                   compatible v5.2+ mounts without unmounting or breaking bind mounts.
+dingo_client_hot_upgrade: false
+dingo_client_hot_upgrade_timeout: 90
+dingo_client_hot_upgrade_min_free_mb: 0
+dingo_client_hot_upgrade_require_eligible: false
+dingo_client_hot_upgrade_fail_on_abort: false
+dingo_client_hot_upgrade_fallback_cold_when_idle: true
+dingo_client_hot_upgrade_helper: /usr/local/libexec/dingofs/dingofs_hot_upgrade.py

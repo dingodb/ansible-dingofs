@@ -135,9 +135,14 @@ def compare_binary(exe, binary):
     return {0: 'current', 1: 'stale'}.get(run(['cmp', '-s', exe, binary]).returncode, 'unknown')
 
 
-def running_version(exe):
+def running_version(exe, base_dir=None):
+    cmd = [exe, '--version']
+    if base_dir is not None and (Path(base_dir) / 'lib').is_dir():
+        cur = os.environ.get('LD_LIBRARY_PATH', '')
+        ld_path = str(Path(base_dir) / 'lib') + (':' + cur if cur else '')
+        cmd = ['env', 'LD_LIBRARY_PATH=' + ld_path, exe, '--version']
     try:
-        result = run([exe, '--version'])
+        result = run(cmd)
     except PROBE_ERRORS:
         return 'unknown'
     # Some released clients print --version and exit 1.
@@ -191,7 +196,7 @@ def inspect_client(unit, base_dir, mount_point, fsname, report_version=False,
         state['pid'] = int(client.name)
         state['binary_match'] = compare_binary(exe, binary)
         if report_version:
-            state['running_version'] = running_version(exe)
+            state['running_version'] = running_version(exe, base_dir=base_dir)
 
         if properties.get('NeedDaemonReload') == 'yes':
             state['config_match'] = 'stale'

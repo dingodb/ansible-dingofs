@@ -687,6 +687,77 @@
            if (dingo_client_mount_check_enabled | default(true) | bool)
            else ((_mount_recheck_fuser.stdout | default('unknown') | trim) != 'idle')
          ) }}
+    _deploy_hot_upgrade_completed: false
+    _deploy_hot_upgrade_rc: -1
+    _deploy_hot_upgrade_payload: {}
+
+# --- Opt-in zero-downtime FUSE hot upgrade for active same-unit instances ---
+- name: "Execute opt-in zero-downtime FUSE hot upgrade for {{ dingo_client_fsname }}"
+  when:
+    - not ansible_check_mode
+    - _restart_needed | bool
+    - dingo_client_hot_upgrade | default(false) | bool
+    - not (_mount_unit_changed | default(false) | bool)
+  block:
+    - name: Record hot-upgrade attempt during deploy
+      import_tasks: ../../common/tasks/client_report.yml
+      vars:
+        client_report_stage: restart
+        client_report_status: started
+        client_report_reason: hot_upgrading_service
+        client_report_changed_on_disk: "{{ _mount_sh.changed or _mount_service.changed or _client_bin.changed }}"
+        client_report_pending_restart: true
+
+    - name: "Run zero-downtime FUSE hot upgrade for {{ dingo_client_fsname }}"
+      command:
+        argv: >-
+          {{ ['/usr/bin/python3',
+              dingo_client_hot_upgrade_helper | default('/usr/local/libexec/dingofs/dingofs_hot_upgrade.py'),
+              'upgrade',
+              '--unit', dingo_client_service_name,
+              '--base-dir', dingo_client_base_dir,
+              '--mount-point', dingo_client_mount_point,
+              '--fsname', dingo_client_fsname,
+              '--mds-addrs', dingo_client_mds_addrs,
+              '--timeout', (dingo_client_hot_upgrade_timeout | default(90) | string),
+              '--min-free-mb', (dingo_client_hot_upgrade_min_free_mb | default(0) | string)] }}
+      register: _deploy_hot_upgrade_exec
+      failed_when: false
+
+    - name: Parse deploy hot-upgrade outcome
+      set_fact:
+        _deploy_hot_upgrade_rc: "{{ _deploy_hot_upgrade_exec.rc | int }}"
+        _deploy_hot_upgrade_payload: "{{ (_deploy_hot_upgrade_exec.stdout | default('{}', true) | trim | from_json) if (_deploy_hot_upgrade_exec.stdout | default('') | trim).startswith('{') else {} }}"
+        _deploy_hot_upgrade_completed: "{{ (_deploy_hot_upgrade_exec.rc | int) == 0 }}"
+        _client_restart_deferred: "{{ false if (_deploy_hot_upgrade_exec.rc | int) == 0 else _client_restart_deferred }}"
+
+    - name: Fail loudly on post-checkpoint deploy hot-upgrade failure
+      assert:
+        that:
+          - (_deploy_hot_upgrade_rc | int) in [0, 3, 10]
+        fail_msg: >-
+          CRITICAL: Hot upgrade failed after checkpoint for {{ dingo_client_service_name }}
+          on {{ inventory_hostname }} (rc={{ _deploy_hot_upgrade_rc }}):
+          {{ _deploy_hot_upgrade_payload | to_json }}
+          stderr={{ _deploy_hot_upgrade_exec.stderr | default('') }}.
+
+    - name: Fail when deploy hot-upgrade pre-flight rejected and require_eligible=true
+      assert:
+        that:
+          - (_deploy_hot_upgrade_rc | int) != 3
+        fail_msg: >-
+          Hot-upgrade pre-flight rejected {{ dingo_client_fsname }} on {{ inventory_hostname }}:
+          {{ _deploy_hot_upgrade_payload.reason | default('ineligible') }}.
+      when: dingo_client_hot_upgrade_require_eligible | default(false) | bool
+
+    - name: Fail when deploy hot-upgrade aborted and fail_on_abort=true
+      assert:
+        that:
+          - (_deploy_hot_upgrade_rc | int) != 10
+        fail_msg: >-
+          Hot-upgrade handover aborted before checkpoint for {{ dingo_client_fsname }}
+          on {{ inventory_hostname }}: {{ _deploy_hot_upgrade_payload | to_json }}.
+      when: dingo_client_hot_upgrade_fail_on_abort | default(false) | bool
 
 - name: Record the attempt to restart this client
   import_tasks: ../../common/tasks/client_report.yml
@@ -699,6 +770,7 @@
   when:
     - _restart_needed | bool
     - not (_client_restart_deferred | bool)
+    - not (_deploy_hot_upgrade_completed | bool)
 
 # Keep the previous mount serving traffic until the replacement is ready and
 # the final usage check has cleared the switch.
@@ -711,6 +783,7 @@
     - _mount_unit_changed | default(false) | bool
     - _restart_needed | bool
     - not (_client_restart_deferred | bool)
+    - not (_deploy_hot_upgrade_completed | bool)
 
 - name: "Restart dingo-client service for {{ dingo_client_fsname }}"
   systemd:
@@ -721,6 +794,7 @@
   when:
     - _restart_needed | bool
     - not (_client_restart_deferred | bool)
+    - not (_deploy_hot_upgrade_completed | bool)
 
 - name: Record a deferred restart after files were updated
   import_tasks: ../../common/tasks/client_report.yml
@@ -751,10 +825,10 @@
     client_report_status: started
     client_report_reason: verifying_service_and_mount
     client_report_changed_on_disk: "{{ (_mount_sh.changed or _mount_service.changed or _client_bin.changed) and not ansible_check_mode }}"
-    client_report_pending_restart: "{{ _restart_needed | bool and not (_client_restart_result.changed | default(false) | bool) }}"
+    client_report_pending_restart: "{{ _restart_needed | bool and not ((_client_restart_result.changed | default(false) | bool) or (_deploy_hot_upgrade_completed | bool)) }}"
   when:
     - not (_client_restart_deferred | bool)
-    - not (_mount_busy_precheck | default(false) | bool) or (_client_restart_result.changed | default(false) | bool)
+    - not (_mount_busy_precheck | default(false) | bool) or (_client_restart_result.changed | default(false) | bool) or (_deploy_hot_upgrade_completed | bool)
 
 - name: "Enable and start dingo-client service for {{ dingo_client_fsname }}"
   systemd:
@@ -763,7 +837,7 @@
     state: started
   when:
     - not (_client_restart_deferred | bool)
-    - not (_mount_busy_precheck | default(false) | bool) or (_client_restart_result.changed | default(false) | bool)
+    - not (_mount_busy_precheck | default(false) | bool) or (_client_restart_result.changed | default(false) | bool) or (_deploy_hot_upgrade_completed | bool)
 
 # Verify mount identity from the kernel table. Probing the path with mountpoint
 # can wait indefinitely for a FUSE request and prevent retrying.
@@ -783,7 +857,7 @@
     - _mounted[0].source == 'DingoFS:' ~ dingo_client_fsname
   when:
     - not (_client_restart_deferred | bool)
-    - not (_mount_busy_precheck | default(false) | bool) or (_client_restart_result.changed | default(false) | bool)
+    - not (_mount_busy_precheck | default(false) | bool) or (_client_restart_result.changed | default(false) | bool) or (_deploy_hot_upgrade_completed | bool)
 
 - name: "Display dingo-client service status for {{ dingo_client_fsname }}"
   shell: systemctl is-active {{ dingo_client_service_name }}
@@ -791,13 +865,13 @@
   changed_when: false
   when:
     - not (_client_restart_deferred | bool)
-    - not (_mount_busy_precheck | default(false) | bool) or (_client_restart_result.changed | default(false) | bool)
+    - not (_mount_busy_precheck | default(false) | bool) or (_client_restart_result.changed | default(false) | bool) or (_deploy_hot_upgrade_completed | bool)
 
 - name: Clear the client restart obligation after verified activation
   file:
     path: "{{ dingo_client_base_dir }}/.restart-required"
     state: absent
-  when: _client_restart_result.changed | default(false) | bool
+  when: (_client_restart_result.changed | default(false) | bool) or (_deploy_hot_upgrade_completed | bool)
 
 - name: Record the final result for this client deployment
   import_tasks: ../../common/tasks/client_report.yml
@@ -806,16 +880,19 @@
     client_report_status: >-
       {{ 'dry_run' if ansible_check_mode else
          (('restart_deferred_busy' if _mount_in_use_state == 'busy' else 'restart_deferred_unknown')
-          if (_restart_needed | bool and not (_client_restart_result.changed | default(false) | bool))
+          if (_restart_needed | bool and not ((_client_restart_result.changed | default(false) | bool) or (_deploy_hot_upgrade_completed | bool)))
           else 'completed') }}
     client_report_reason: >-
       {{ 'check_mode' if ansible_check_mode else
-         (('mount_in_use' if _mount_in_use_state == 'busy' else 'mount_usage_not_verified')
-          if (_restart_needed | bool and not (_client_restart_result.changed | default(false) | bool))
+         (('hot_upgrade_aborted_resumed_old' if (_deploy_hot_upgrade_rc | int) == 10
+           else ('hot_upgrade_ineligible' if (_deploy_hot_upgrade_rc | int) == 3
+           else ('mount_in_use' if _mount_in_use_state == 'busy' else 'mount_usage_not_verified')))
+          if (_restart_needed | bool and not ((_client_restart_result.changed | default(false) | bool) or (_deploy_hot_upgrade_completed | bool)))
+          else ('hot_upgraded' if (_deploy_hot_upgrade_completed | bool)
           else ('restarted' if _client_restart_result.changed | default(false) | bool
-          else ('restart_marker_reconciled' if _client_reconciliation.reconciled | default(false) else 'unchanged'))) }}
+          else ('restart_marker_reconciled' if _client_reconciliation.reconciled | default(false) else 'unchanged')))) }}
     client_report_changed_on_disk: "{{ (_mount_sh.changed or _mount_service.changed or _client_bin.changed) and not ansible_check_mode }}"
-    client_report_pending_restart: "{{ _restart_needed | bool and not (_client_restart_result.changed | default(false) | bool) }}"
+    client_report_pending_restart: "{{ _restart_needed | bool and not ((_client_restart_result.changed | default(false) | bool) or (_deploy_hot_upgrade_completed | bool)) }}"
 
 - name: "Show deployment summary for {{ dingo_client_fsname }}"
   debug:
