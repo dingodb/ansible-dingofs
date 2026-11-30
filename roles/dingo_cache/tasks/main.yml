@@ -753,6 +753,7 @@
 
     skipped = [d for d in disks if d not in group]
     size_mb = int(min(d[1] for d in group) * ratio / (1024 * 1024)) if group else 0
+    total_size_mb = len(group) * size_mb
 
     # Resolve log_dir per host from what is ACTUALLY MOUNTED (Issue #18):
     #   1) A separate log-prefix tree (e.g. /mnt/aux) that is actually mounted
@@ -801,6 +802,7 @@
         "dirs": ["%s/%s" % (d[0], data_subdir) for d in group],
         "count": len(group),
         "size_mb": size_mb,
+        "total_size_mb": total_size_mb,
         "skipped": ["%s (%s)" % (d[0], gib(d[1])) for d in skipped],
         "ignored": ignored,
         "log_dir": log_dir,
@@ -828,13 +830,57 @@
       or only run cache_02_lvm.yml on hosts with uniform NVMe disks >= 1 TB.
   when: disk_selection is succeeded
 
+- name: Validate dingo-cache weight configuration
+  assert:
+    that:
+      - dingo_cache_weight_mode in ['capacity', 'disk_count', 'static']
+      - >-
+        dingo_cache_weight_mode != 'capacity'
+        or ((dingo_cache_weight_unit_gb | string) is match('^[1-9][0-9]*\Z'))
+      - >-
+        dingo_cache_weight_mode != 'disk_count'
+        or ((dingo_cache_weight_per_disk | string) is match('^[1-9][0-9]*\Z'))
+      - >-
+        dingo_cache_weight_mode != 'static'
+        or (
+          ((dingo_cache_group_weight | string) is match('^[1-9][0-9]*\Z'))
+          and ((dingo_cache_group_weight | int) <= 4294967295)
+        )
+    fail_msg: >-
+      Invalid dingo-cache weight configuration:
+      dingo_cache_weight_mode={{ dingo_cache_weight_mode | default('') }},
+      dingo_cache_weight_unit_gb={{ dingo_cache_weight_unit_gb | default('') }},
+      dingo_cache_weight_per_disk={{ dingo_cache_weight_per_disk | default('') }},
+      dingo_cache_group_weight={{ dingo_cache_group_weight | default('') }}.
+      Allowed modes: capacity, disk_count, static; numeric parameters must be positive integers
+      (group_weight <= 4294967295).
+
 - name: Use selected uniform cache dirs (single cache_size_mb applies to all)
   set_fact:
     dingo_cache_cache_dirs: "{{ _cache_sel.dirs | join(',') }}"
-    dingo_cache_cache_size_mb: "{{ _cache_sel.size_mb }}"
-    dingo_cache_group_weight: "{{ (_cache_sel.count | int) * (dingo_cache_weight_per_disk | int) }}"
+    dingo_cache_cache_size_mb: "{{ _cache_sel.size_mb | int }}"
+    dingo_cache_total_size_mb: "{{ (_cache_sel.total_size_mb | default((_cache_sel.count | int) * (_cache_sel.size_mb | int))) | int }}"
+    dingo_cache_group_weight: >-
+      {%- if dingo_cache_weight_mode == 'capacity' -%}
+        {%- set _total_mb = (_cache_sel.total_size_mb | default((_cache_sel.count | int) * (_cache_sel.size_mb | int))) | int -%}
+        {%- set _unit_mb = (dingo_cache_weight_unit_gb | int) * 1024 -%}
+        {{ [1, ((_total_mb + (_unit_mb // 2)) // _unit_mb)] | max }}
+      {%- elif dingo_cache_weight_mode == 'disk_count' -%}
+        {{ (_cache_sel.count | int) * (dingo_cache_weight_per_disk | int) }}
+      {%- else -%}
+        {{ dingo_cache_group_weight | int }}
+      {%- endif -%}
     dingo_cache_log_dir: "{{ _cache_sel.log_dir }}"
   when: disk_selection is succeeded and _cache_sel.dirs | length > 0
+
+- name: Validate effective dingo-cache group weight
+  assert:
+    that:
+      - (dingo_cache_group_weight | string) is match('^[1-9][0-9]*\Z')
+      - (dingo_cache_group_weight | int) >= 1
+      - (dingo_cache_group_weight | int) <= 4294967295
+    fail_msg: >-
+      Computed dingo_cache_group_weight={{ dingo_cache_group_weight }} is out of valid uint32 range [1, 4294967295].
 
 - name: Warn when configured log prefix is not mounted on this host
   debug:
@@ -849,9 +895,16 @@
       Selected {{ _cache_sel.dirs | length }} uniform disk(s):
       {{ _cache_sel.dirs | join(', ') }}
       cache_size_mb={{ _cache_sel.size_mb }} MB per disk
-      ({{ dingo_cache_disk_usage_ratio }} × capacity, {{ dingo_cache_free_space_ratio }}
+      (total {{ dingo_cache_total_size_mb }} MiB / {{ '%.1f' | format((dingo_cache_total_size_mb | int) / 1024.0) }} GiB,
+      {{ dingo_cache_disk_usage_ratio }} × capacity, {{ dingo_cache_free_space_ratio }}
       free-space floor) group_weight={{ dingo_cache_group_weight }}
-      ({{ _cache_sel.count }} disk(s) × {{ dingo_cache_weight_per_disk }} per disk)
+      ({% if dingo_cache_weight_mode == 'capacity' -%}
+      capacity mode: {{ '%.1f' | format((dingo_cache_total_size_mb | int) / 1024.0) }} GiB ÷ {{ dingo_cache_weight_unit_gb }} GiB/unit, floor 1
+      {%- elif dingo_cache_weight_mode == 'disk_count' -%}
+      disk_count mode: {{ _cache_sel.count }} disk(s) × {{ dingo_cache_weight_per_disk }} per disk
+      {%- else -%}
+      static mode: pinned {{ dingo_cache_group_weight }}
+      {%- endif %})
       iodepth={{ dingo_cache_iodepth }} per disk
       excluded from cache: {{ _cache_sel.skipped | join('; ') if _cache_sel.skipped | length > 0 else 'none' }}
       ignored duplicate/runtime mounts: {{ _cache_sel.ignored | join('; ') if _cache_sel.ignored | length > 0 else 'none' }}

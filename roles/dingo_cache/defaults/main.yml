@@ -7,13 +7,23 @@ dingo_cache_existing_only: false
 
 dingo_cache_listen_port: 11000
 dingo_cache_group_name: openclaw-group
-# group_weight is AUTO-COMPUTED at deploy time as:
-#   dingo_cache_group_weight = weight_per_disk × number of selected cache disks
-# (see tasks/main.yml). Weight is relative among nodes of the same cache group, so
-# a node with more disks carries proportionally more requests. Static value below is
-# a FALLBACK only.
+# group_weight is AUTO-COMPUTED at deploy time from the host's total allocated
+# cache capacity (selected disks × per-disk cache_size_mb):
+#   capacity   (default): max(1, round(total_cache_gib / dingo_cache_weight_unit_gb))
+#   disk_count (legacy):  selected_disk_count × dingo_cache_weight_per_disk
+#   static:               use dingo_cache_group_weight directly (e.g. per-host pin)
+# Weight is relative among nodes in the same cache group. The default unit of
+# 100 GiB keeps weights in the same order of magnitude as legacy 20/disk (e.g.
+# 2×3.5T@50% ≈ 3575 GiB → 36 vs legacy 40; 3×3.5T@50% ≈ 5363 GiB → 54 vs
+# legacy 60), allowing safe rolling upgrades on existing clusters while
+# avoiding ±1 jitter across minor statvfs differences. Tune
+# dingo_cache_weight_unit_gb (e.g. 10 or 1) for finer granularity on new or
+# small clusters. Static dingo_cache_group_weight below is the FALLBACK when
+# mode is 'static' or no cache mounts are discovered.
+dingo_cache_weight_mode: capacity
+dingo_cache_weight_unit_gb: 100
 dingo_cache_weight_per_disk: 20
-dingo_cache_group_weight: 100   # FALLBACK only — overridden by auto-computed weight
+dingo_cache_group_weight: 100   # FALLBACK / static value
 # Fraction of each selected disk's TOTAL capacity to use as cache (0.0 - 1.0).
 # Disk selection (auto-discovery, see tasks/main.yml): mounts smaller than
 # dingo_cache_min_disk_gb are EXCLUDED from caching (the first excluded disk is reused
