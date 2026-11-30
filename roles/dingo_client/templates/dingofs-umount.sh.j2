@@ -7,6 +7,21 @@
 g_dingo="{{ dingo_client_base_dir }}/bin/dingo"
 g_mnt="{{ dingo_client_mount_point }}"
 g_mdsaddr="{{ dingo_client_mds_addrs }}"
+{% set _raw_svc = (dingo_client_service_name | default('dingofs-mount-' ~ dingo_client_fsname)) %}
+{% set _svc_name = _raw_svc[:-8] if _raw_svc.endswith('.service') else _raw_svc %}
+
+# DINGOFS_HOT_UPGRADE_GUARD
+if [ -f "/run/dingofs/handover-{{ _svc_name }}.lock" ]; then
+    echo "Hot-upgrade handover active (/run/dingofs/handover-{{ _svc_name }}.lock); skipping ExecStop unmount."
+    exit 0
+fi
+if [ -n "${MAINPID:-}" ] && [ -r "${g_mnt}/.stats" ]; then
+    _stats_pid=$(timeout 2 awk -F: '/^pid *:/{gsub(/ /,"",$2); print $2; exit}' "${g_mnt}/.stats" 2>/dev/null || true)
+    if [ -n "${_stats_pid}" ] && [ "${_stats_pid}" != "${MAINPID}" ] && kill -0 "${_stats_pid}" 2>/dev/null; then
+        echo "Mount ${g_mnt} already served by successor PID ${_stats_pid}; skipping unmount."
+        exit 0
+    fi
+fi
 
 # Nothing to detach: the service never mounted, or the mount is already gone.
 # Exit 0 so systemd does not report the stop as failed.

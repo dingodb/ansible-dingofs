@@ -40,6 +40,7 @@
   when:
     - _upgrade_usage.rc | default(-1) | int == 1
     - not (dingo_client_stage_when_busy | default(true) | bool)
+    - not (dingo_client_hot_upgrade | default(false) | bool)
 
 - name: Record this busy upgrade as unchanged
   import_tasks: ../../common/tasks/client_report.yml
@@ -51,6 +52,7 @@
   when:
     - _upgrade_usage.rc | default(-1) | int == 1
     - not (dingo_client_stage_when_busy | default(true) | bool)
+    - not (dingo_client_hot_upgrade | default(false) | bool)
 
 - name: Record an upgrade dry run
   import_tasks: ../../common/tasks/client_report.yml
@@ -64,18 +66,22 @@
     - >-
       (_upgrade_usage.rc | default(-1) | int == 0)
       or ((_upgrade_usage.rc | default(-1) | int == 1)
-          and (dingo_client_stage_when_busy | default(true) | bool))
+          and ((dingo_client_stage_when_busy | default(true) | bool)
+               or (dingo_client_hot_upgrade | default(false) | bool)))
 
 - name: Note staged upgrade on busy mountpoint
   debug:
     msg: >-
-      STAGING {{ client_instance.fsname }} on {{ inventory_hostname }}:
-      {{ client_instance.mount_point }} is in use; updating binary on disk and
-      deferring restart of {{ _upgrade_unit }} until idle.
+      {{ 'HOT-UPGRADE CANDIDATE' if (dingo_client_hot_upgrade | default(false) | bool) else 'STAGING' }}
+      {{ client_instance.fsname }} on {{ inventory_hostname }}:
+      {{ client_instance.mount_point }} is in use;
+      {{ 'evaluating opt-in zero-downtime FUSE hot upgrade for ' ~ _upgrade_unit
+         if (dingo_client_hot_upgrade | default(false) | bool)
+         else 'updating binary on disk and deferring restart of ' ~ _upgrade_unit ~ ' until idle.' }}
       {{ _upgrade_usage.stdout_lines | default([]) | select('search', 'IN USE|BUSY|pod=|pid=|container=|namespace=') | list | join(' | ') }}
   when:
     - _upgrade_usage.rc | default(-1) | int == 1
-    - dingo_client_stage_when_busy | default(true) | bool
+    - (dingo_client_stage_when_busy | default(true) | bool) or (dingo_client_hot_upgrade | default(false) | bool)
     - not (dingo_client_upgrade_dry_run | bool)
 
 - name: Upgrade or stage this client instance
@@ -92,4 +98,5 @@
     - >-
       (_upgrade_usage.rc | default(-1) | int == 0)
       or ((_upgrade_usage.rc | default(-1) | int == 1)
-          and (dingo_client_stage_when_busy | default(true) | bool))
+          and ((dingo_client_stage_when_busy | default(true) | bool)
+               or (dingo_client_hot_upgrade | default(false) | bool)))

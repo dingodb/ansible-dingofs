@@ -296,6 +296,24 @@
     - _dingo_clients_has_targets | default(true) | bool
     - dingo_client_mount_check_enabled | default(true) | bool
 
+- name: Create libexec directory for client hot-upgrade helper (client hosts)
+  file:
+    path: "{{ (dingo_client_hot_upgrade_helper | default('/usr/local/libexec/dingofs/dingofs_hot_upgrade.py')) | dirname }}"
+    state: directory
+    mode: "0755"
+  when:
+    - _dingo_clients_has_targets | default(true) | bool
+    - dingo_client_hot_upgrade | default(false) | bool
+
+- name: Deploy zero-downtime FUSE hot-upgrade helper (client hosts)
+  copy:
+    src: "{{ role_path }}/../common/files/dingofs_hot_upgrade.py"
+    dest: "{{ dingo_client_hot_upgrade_helper | default('/usr/local/libexec/dingofs/dingofs_hot_upgrade.py') }}"
+    mode: "0755"
+  when:
+    - _dingo_clients_has_targets | default(true) | bool
+    - dingo_client_hot_upgrade | default(false) | bool
+
 # --- CPU pinning host setup (v5.2+, once per host, before the instance loop) ---
 # The detect script and the claim seed are host-scoped: every mount on the host
 # (alayanew, manila, ...) draws from the same free-CPU pool, so seeding happens

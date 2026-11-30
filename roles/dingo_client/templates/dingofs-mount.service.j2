@@ -15,7 +15,19 @@ ExecStartPre={{ IB_CHECK_SCRIPT | default('/root/dingofs/script/check/check-ib-r
 # ExecStartPre waiting counts against TimeoutStartSec (default 90s).
 TimeoutStartSec={{ (IB_WAIT_TIMEOUT | default(60) | int) + 60 }}
 {% endif %}
+{% set _raw_svc = (dingo_client_service_name | default('dingofs-mount-' ~ dingo_client_fsname)) %}
+{% set _svc_name = _raw_svc[:-8] if _raw_svc.endswith('.service') else _raw_svc %}
+{% if dingo_client_hot_upgrade | default(false) | bool %}
+Type=forking
+RuntimeDirectory=dingofs
+RuntimeDirectoryPreserve=yes
+PIDFile=/run/dingofs/{{ _svc_name }}.pid
+NotifyAccess=all
+ExecStart={{ dingo_client_base_dir }}/dingofs-mount.sh --daemon-pidfile /run/dingofs/{{ _svc_name }}.pid
+ExecReload=/usr/bin/python3 {{ dingo_client_hot_upgrade_helper | default('/usr/local/libexec/dingofs/dingofs_hot_upgrade.py') }} reload --unit {{ _svc_name }} --base-dir {{ dingo_client_base_dir }} --mount-point {{ dingo_client_mount_point }} --fsname {{ dingo_client_fsname }}
+{% else %}
 ExecStart={{ dingo_client_base_dir }}/dingofs-mount.sh
+{% endif %}
 # Detach through the dingo CLI so the client flushes and deregisters before
 # systemd signals the process. The leading '-' keeps a failed unmount (e.g.
 # MDS unreachable) from blocking a restart -- systemd terminates the client

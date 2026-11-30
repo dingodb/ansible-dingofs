@@ -1,5 +1,12 @@
 ---
-- name: Record that this idle client binary is being upgraded
+- name: Reset per-instance hot-upgrade state
+  set_fact:
+    _hot_upgrade_precheck_blocked: false
+    _hot_upgrade_completed: false
+    _hot_upgrade_rc: -1
+    _hot_upgrade_payload: {}
+
+- name: Record that this client binary is being upgraded
   import_tasks: ../../common/tasks/client_report.yml
   vars:
     client_report_stage: configure
@@ -29,143 +36,359 @@
   assert:
     that: _upgrade_candidate.stat.isreg | default(false)
 
-- name: Record the restart obligation before replacing the binary
-  copy:
-    content: "restart required\n"
-    dest: "{{ _base_dir }}/.restart-required"
-    mode: "0600"
-  when: _upgrade_candidate.stat.checksum != _bin_stat.stat.checksum
-
-# cp -p with `creates`, not mv: the backup has to survive a second upgrade.
-# `mv` ran unconditionally, so a second pass moved the freshly deployed binary
-# over .bak -- the known-good rollback copy was silently replaced by the new
-# (possibly broken) one, exactly when you would want it back.
-- name: "Backup current binary for {{ client_instance.fsname }}"
-  command:
-    argv:
-      - cp
-      - -p
-      - "{{ _bin_path }}"
-      - "{{ _bak_path }}"
-  args:
-    creates: "{{ _bak_path }}"
-  when:
-    - _bin_stat.stat.exists
-    - _upgrade_candidate.stat.checksum != _bin_stat.stat.checksum
-# --- Step 2: Copy new binary ---
-- name: "Copy new dingo-client binary for {{ client_instance.fsname }}"
-  copy:
-    src: "{{ dingo_client_upgrade_bin_src }}"
-    dest: "{{ _bin_path }}"
-    mode: "0755"
-  register: _upgrade_copy
-
-- name: Check for an outstanding restart
-  stat:
-    path: "{{ _base_dir }}/.restart-required"
-  register: _upgrade_pending
-
-- name: Reconcile an already activated client upgrade
-  dingofs_client_runtime:
-    unit: "{{ _upgrade_unit }}"
-    base_dir: "{{ _base_dir }}"
-    mount_point: "{{ client_instance.mount_point }}"
-    fsname: "{{ client_instance.fsname }}"
-    reconcile: true
-  register: _upgrade_reconciliation
+# When dingo_client_stage_when_busy=false on a busy mount with hot-upgrade enabled,
+# validate pre-flight against a temporary candidate before touching the installed binary.
+- name: Pre-validate hot-upgrade eligibility before staging on a busy mount (stage_when_busy=false)
   when:
     - not ansible_check_mode
-    - _upgrade_pending.stat.exists
-    - not _upgrade_copy.changed
-
-- name: Apply the outstanding restart
-  when:
-    - _upgrade_pending.stat.exists
-    - not (_upgrade_reconciliation.reconciled | default(false))
+    - dingo_client_hot_upgrade | default(false) | bool
+    - not (dingo_client_stage_when_busy | default(true) | bool)
+    - _upgrade_usage.rc | default(-1) | int == 1
   block:
-    - name: Record the last usage check before upgrade restart
-      import_tasks: ../../common/tasks/client_report.yml
-      vars:
-        client_report_stage: restart_check
-        client_report_status: started
-        client_report_reason: checking_mount_before_restart
-        client_report_changed_on_disk: "{{ _upgrade_copy.changed | bool and not ansible_check_mode }}"
-        client_report_pending_restart: true
-
-    - name: Recheck mount usage immediately before restart
-      command:
-        argv: "{{ ['bash', dingo_client_mount_check_script, client_instance.mount_point, '--dry-run'] + (['--strict'] if dingo_client_mount_check_strict | default(false) | bool else []) + (['--ignore-stale-mounts'] if dingo_client_ignore_stale_mounts | default(false) | bool else []) }}"
-      register: _upgrade_recheck
+    - name: Copy temporary candidate binary for pre-flight validation
+      copy:
+        src: "{{ dingo_client_upgrade_bin_src }}"
+        dest: "{{ _base_dir }}/bin/.dingo-client.hotupg-preflight"
+        mode: "0755"
       changed_when: false
-      failed_when: _upgrade_recheck.rc not in [0, 1]
 
-    - name: Record a restart deferred after the binary update
-      import_tasks: ../../common/tasks/client_report.yml
-      vars:
-        client_report_stage: restart_check
-        client_report_status: restart_deferred_busy
-        client_report_reason: mount_in_use
-        client_report_changed_on_disk: "{{ _upgrade_copy.changed | bool and not ansible_check_mode }}"
-        client_report_pending_restart: true
-      when: _upgrade_recheck.rc | default(-1) == 1
+    - name: Run hot-upgrade pre-flight before replacing binary
+      command:
+        argv: >-
+          {{ ['/usr/bin/python3',
+              dingo_client_hot_upgrade_helper | default('/usr/local/libexec/dingofs/dingofs_hot_upgrade.py'),
+              'preflight',
+              '--unit', _upgrade_unit,
+              '--base-dir', _base_dir,
+              '--mount-point', client_instance.mount_point,
+              '--fsname', client_instance.fsname,
+              '--min-free-mb', (dingo_client_hot_upgrade_min_free_mb | default(0) | string),
+              '--candidate-bin', _base_dir ~ '/bin/.dingo-client.hotupg-preflight']
+             + (['--mds-addrs', client_instance.mds_addrs] if (client_instance.mds_addrs | default('') | length > 0) else []) }}
+      register: _hot_upgrade_early_pf
+      changed_when: false
+      failed_when: false
+  always:
+    - name: Remove temporary pre-flight candidate binary
+      file:
+        path: "{{ _base_dir }}/bin/.dingo-client.hotupg-preflight"
+        state: absent
+      changed_when: false
 
-    - name: Warn that the upgrade restart was deferred because the mountpoint is in use
-      debug:
-        msg: >-
-          Skipped the restart of {{ _upgrade_unit }}: {{ client_instance.mount_point }} is in use
-          {%- if (_upgrade_recheck.stdout_lines | default([])) | length > 0 %}
-          ({{ _upgrade_recheck.stdout_lines | select('search', 'IN USE|BUSY|pod=|pid=|container=|namespace=') | list | join(' | ') }})
-          {%- endif -%}.
-          The new binary IS already updated on disk (.restart-required preserved);
-          Once idle, use {{ dingo_client_upgrade_script_path | default('/tmp/dingofs_restart_check.sh') }}
-          or re-run playbooks/client_07_upgrade.yml.
-      when: _upgrade_recheck.rc | default(-1) == 1
+- name: Evaluate pre-staging hot-upgrade block when stage_when_busy=false
+  set_fact:
+    _hot_upgrade_precheck_blocked: "{{ (_hot_upgrade_early_pf.rc | default(0) | int) != 0 }}"
+    _hot_upgrade_payload: "{{ (_hot_upgrade_early_pf.stdout | default('{}', true) | from_json) if (_hot_upgrade_early_pf is defined and (_hot_upgrade_early_pf.stdout | default('') | trim | length > 0)) else {} }}"
+  when:
+    - _hot_upgrade_early_pf is defined
+    - _hot_upgrade_early_pf.rc is defined
 
-    - name: Restart and verify only a client that remains idle
-      when: _upgrade_recheck.rc | default(-1) == 0
+- name: Fail when hot-upgrade pre-flight rejected and require_eligible=true
+  assert:
+    that:
+      - not (_hot_upgrade_precheck_blocked | bool)
+    fail_msg: >-
+      Hot-upgrade pre-flight rejected {{ client_instance.fsname }} on {{ inventory_hostname }}
+      before touching disk: {{ _hot_upgrade_payload.reason | default('ineligible') }}.
+  when:
+    - _hot_upgrade_precheck_blocked | bool
+    - dingo_client_hot_upgrade_require_eligible | default(false) | bool
+
+- name: Warn when busy instance rejected pre-flight with stage_when_busy=false
+  debug:
+    msg: >-
+      SKIPPING {{ client_instance.fsname }} on {{ inventory_hostname }} without changing disk:
+      mountpoint is busy, dingo_client_stage_when_busy=false, and hot-upgrade pre-flight
+      rejected handover ({{ _hot_upgrade_payload.reason | default('ineligible') }}).
+  when: _hot_upgrade_precheck_blocked | bool
+
+- name: Stage binary and apply cold restart or zero-downtime hot upgrade
+  when: not (_hot_upgrade_precheck_blocked | bool)
+  block:
+    - name: Record the restart obligation before replacing the binary
+      copy:
+        content: "restart required\n"
+        dest: "{{ _base_dir }}/.restart-required"
+        mode: "0600"
+      when: _upgrade_candidate.stat.checksum != _bin_stat.stat.checksum
+
+    # cp -p with `creates`, not mv: the backup has to survive a second upgrade.
+    - name: "Backup current binary for {{ client_instance.fsname }}"
+      command:
+        argv:
+          - cp
+          - -p
+          - "{{ _bin_path }}"
+          - "{{ _bak_path }}"
+      args:
+        creates: "{{ _bak_path }}"
+      when:
+        - _bin_stat.stat.exists
+        - _upgrade_candidate.stat.checksum != _bin_stat.stat.checksum
+
+    # --- Step 2: Copy new binary ---
+    - name: "Copy new dingo-client binary for {{ client_instance.fsname }}"
+      copy:
+        src: "{{ dingo_client_upgrade_bin_src }}"
+        dest: "{{ _bin_path }}"
+        mode: "0755"
+      register: _upgrade_copy
+
+    - name: Check for an outstanding restart
+      stat:
+        path: "{{ _base_dir }}/.restart-required"
+      register: _upgrade_pending
+
+    - name: Reconcile an already activated client upgrade
+      dingofs_client_runtime:
+        unit: "{{ _upgrade_unit }}"
+        base_dir: "{{ _base_dir }}"
+        mount_point: "{{ client_instance.mount_point }}"
+        fsname: "{{ client_instance.fsname }}"
+        reconcile: true
+      register: _upgrade_reconciliation
+      when:
+        - not ansible_check_mode
+        - _upgrade_pending.stat.exists
+        - not _upgrade_copy.changed
+
+    - name: Apply the outstanding restart or hot upgrade
+      when:
+        - _upgrade_pending.stat.exists
+        - not (_upgrade_reconciliation.reconciled | default(false))
       block:
-        - name: Record the upgrade restart attempt
+        - name: Record the last usage check before upgrade activation
           import_tasks: ../../common/tasks/client_report.yml
           vars:
-            client_report_stage: restart
+            client_report_stage: restart_check
             client_report_status: started
-            client_report_reason: restarting_service
+            client_report_reason: checking_mount_before_restart
             client_report_changed_on_disk: "{{ _upgrade_copy.changed | bool and not ansible_check_mode }}"
             client_report_pending_restart: true
 
-        - name: Restart this client service
-          systemd:
-            name: "{{ _upgrade_unit }}"
-            state: restarted
-
-        - name: Record the start of upgraded mount verification
-          import_tasks: ../../common/tasks/client_report.yml
-          vars:
-            client_report_stage: verify
-            client_report_status: started
-            client_report_reason: verifying_restarted_mount
-            client_report_changed_on_disk: "{{ _upgrade_copy.changed | bool and not ansible_check_mode }}"
-            client_report_pending_restart: true
-
-        - name: Verify the intended DingoFS mount after restart
+        - name: Recheck mount usage immediately before activation
           command:
-            argv: [findmnt, --kernel, --nocanonicalize, --json, --output, 'FSTYPE,SOURCE', --mountpoint, "{{ client_instance.mount_point }}"]
-          vars:
-            _mounted: "{{ (_upgraded_mount.stdout | default('{\"filesystems\":[]}', true) | from_json).filesystems }}"
-          register: _upgraded_mount
-          until:
-            - _upgraded_mount.rc == 0
-            - _mounted | length == 1
-            - _mounted[0].fstype is match('^fuse([.]|$)')
-            - _mounted[0].source == 'DingoFS:' ~ client_instance.fsname
-          retries: 10
-          delay: 3
+            argv: "{{ ['bash', dingo_client_mount_check_script, client_instance.mount_point, '--dry-run'] + (['--strict'] if dingo_client_mount_check_strict | default(false) | bool else []) + (['--ignore-stale-mounts'] if dingo_client_ignore_stale_mounts | default(false) | bool else []) }}"
+          register: _upgrade_recheck
           changed_when: false
+          failed_when: _upgrade_recheck.rc not in [0, 1]
 
-        - name: Clear the completed restart marker
-          file:
-            path: "{{ _base_dir }}/.restart-required"
-            state: absent
+        # --- Opt-in zero-downtime FUSE hot upgrade path ---
+        - name: Execute opt-in zero-downtime FUSE hot upgrade
+          when:
+            - not ansible_check_mode
+            - dingo_client_hot_upgrade | default(false) | bool
+          block:
+            - name: Record hot-upgrade handover attempt
+              import_tasks: ../../common/tasks/client_report.yml
+              vars:
+                client_report_stage: restart
+                client_report_status: started
+                client_report_reason: hot_upgrading_service
+                client_report_changed_on_disk: "{{ _upgrade_copy.changed | bool }}"
+                client_report_pending_restart: true
+
+            - name: "Run zero-downtime FUSE hot upgrade for {{ client_instance.fsname }}"
+              command:
+                argv: >-
+                  {{ ['/usr/bin/python3',
+                      dingo_client_hot_upgrade_helper | default('/usr/local/libexec/dingofs/dingofs_hot_upgrade.py'),
+                      'upgrade',
+                      '--unit', _upgrade_unit,
+                      '--base-dir', _base_dir,
+                      '--mount-point', client_instance.mount_point,
+                      '--fsname', client_instance.fsname,
+                      '--timeout', (dingo_client_hot_upgrade_timeout | default(90) | string),
+                      '--min-free-mb', (dingo_client_hot_upgrade_min_free_mb | default(0) | string)]
+                     + (['--mds-addrs', client_instance.mds_addrs] if (client_instance.mds_addrs | default('') | length > 0) else []) }}
+              register: _hot_upgrade_exec
+              failed_when: false
+
+            - name: Parse hot-upgrade execution outcome
+              set_fact:
+                _hot_upgrade_rc: "{{ _hot_upgrade_exec.rc | int }}"
+                _hot_upgrade_payload: "{{ (_hot_upgrade_exec.stdout | default('{}', true) | trim | from_json) if (_hot_upgrade_exec.stdout | default('') | trim).startswith('{') else {'raw_stdout': _hot_upgrade_exec.stdout | default(''), 'raw_stderr': _hot_upgrade_exec.stderr | default('')} }}"
+                _hot_upgrade_completed: "{{ (_hot_upgrade_exec.rc | int) == 0 }}"
+
+            - name: Record and fail loudly on post-checkpoint hot-upgrade failure
+              import_tasks: ../../common/tasks/client_report.yml
+              vars:
+                client_report_stage: restart
+                client_report_status: failed
+                client_report_reason: hot_upgrade_post_checkpoint_failed
+                client_report_changed_on_disk: "{{ _upgrade_copy.changed | bool }}"
+                client_report_pending_restart: true
+              when: (_hot_upgrade_rc | int) not in [0, 3, 10]
+
+            - name: Fail loudly when hot upgrade fails after checkpoint
+              assert:
+                that:
+                  - (_hot_upgrade_rc | int) in [0, 3, 10]
+                fail_msg: >-
+                  CRITICAL: Hot upgrade failed after checkpoint or left {{ _upgrade_unit }}
+                  in an unverified state on {{ inventory_hostname }} (rc={{ _hot_upgrade_rc }}):
+                  {{ _hot_upgrade_payload | to_json }}
+                  stderr={{ _hot_upgrade_exec.stderr | default('') }}.
+                  Diagnostic state preserved; halting batch before touching further hosts.
+
+            - name: Fail when pre-flight rejected hot upgrade and require_eligible=true
+              assert:
+                that:
+                  - (_hot_upgrade_rc | int) != 3
+                fail_msg: >-
+                  Hot-upgrade pre-flight rejected {{ client_instance.fsname }} on
+                  {{ inventory_hostname }} before triggering handover:
+                  {{ _hot_upgrade_payload.reason | default('ineligible') }}.
+              when: dingo_client_hot_upgrade_require_eligible | default(false) | bool
+
+            - name: Fail when pre-checkpoint handover aborted and fail_on_abort=true
+              assert:
+                that:
+                  - (_hot_upgrade_rc | int) != 10
+                fail_msg: >-
+                  Hot-upgrade handover aborted before checkpoint for {{ client_instance.fsname }}
+                  on {{ inventory_hostname }} (old process verified still serving):
+                  {{ _hot_upgrade_payload | to_json }}.
+              when: dingo_client_hot_upgrade_fail_on_abort | default(false) | bool
+
+            - name: Warn when pre-checkpoint handover aborted cleanly (old process still serving)
+              debug:
+                msg: >-
+                  ABORTED (SAFE): Hot-upgrade handover for {{ _upgrade_unit }} on
+                  {{ inventory_hostname }} aborted before checkpoint ({{ _hot_upgrade_payload | to_json }});
+                  verified old process {{ _hot_upgrade_payload.old_pid | default('') }} resumed serving
+                  with zero mount interruption. .restart-required preserved.
+              when: (_hot_upgrade_rc | int) == 10
+
+            - name: Warn when hot upgrade was rejected by pre-flight on a busy mount
+              debug:
+                msg: >-
+                  REJECTED BEFORE HANDOVER: {{ _upgrade_unit }} on {{ inventory_hostname }}
+                  is not eligible for hot upgrade ({{ _hot_upgrade_payload.reason | default('ineligible') }}).
+                  Mount is busy; keeping staged binary and .restart-required until idle.
+              when:
+                - (_hot_upgrade_rc | int) == 3
+                - _upgrade_recheck.rc | default(-1) == 1
+
+            - name: Verify the intended DingoFS mount after hot upgrade
+              command:
+                argv: [findmnt, --kernel, --nocanonicalize, --json, --output, 'FSTYPE,SOURCE', --mountpoint, "{{ client_instance.mount_point }}"]
+              vars:
+                _mounted: "{{ (_hot_upgraded_mount.stdout | default('{\"filesystems\":[]}', true) | from_json).filesystems }}"
+              register: _hot_upgraded_mount
+              until:
+                - _hot_upgraded_mount.rc == 0
+                - _mounted | length == 1
+                - _mounted[0].fstype is match('^fuse([.]|$)')
+                - _mounted[0].source == 'DingoFS:' ~ client_instance.fsname
+              retries: 5
+              delay: 1
+              changed_when: false
+              when: _hot_upgrade_completed | bool
+
+            - name: Clear the completed restart marker after hot upgrade
+              file:
+                path: "{{ _base_dir }}/.restart-required"
+                state: absent
+              when: _hot_upgrade_completed | bool
+
+        # --- Existing cold-restart / busy-defer path ---
+        - name: Decide whether cold restart or busy deferral still applies
+          set_fact:
+            _run_cold_restart: >-
+              {{ not (_hot_upgrade_completed | bool)
+                 and (_upgrade_recheck.rc | default(-1) == 0)
+                 and (
+                   not (dingo_client_hot_upgrade | default(false) | bool)
+                   or (
+                     (_hot_upgrade_rc | int) == 3
+                     and (dingo_client_hot_upgrade_fallback_cold_when_idle | default(true) | bool)
+                   )
+                 ) }}
+            _record_busy_defer: >-
+              {{ not (_hot_upgrade_completed | bool)
+                 and not (
+                   (_upgrade_recheck.rc | default(-1) == 0)
+                   and (
+                     not (dingo_client_hot_upgrade | default(false) | bool)
+                     or (
+                       (_hot_upgrade_rc | int) == 3
+                       and (dingo_client_hot_upgrade_fallback_cold_when_idle | default(true) | bool)
+                     )
+                   )
+                 ) }}
+
+        - name: Record a restart deferred after the binary update
+          import_tasks: ../../common/tasks/client_report.yml
+          vars:
+            client_report_stage: restart_check
+            client_report_status: restart_deferred_busy
+            client_report_reason: >-
+              {{ 'hot_upgrade_aborted_resumed_old' if (_hot_upgrade_rc | int) == 10
+                 else ('hot_upgrade_ineligible' if (_hot_upgrade_rc | int) == 3 else 'mount_in_use') }}
+            client_report_changed_on_disk: "{{ _upgrade_copy.changed | bool and not ansible_check_mode }}"
+            client_report_pending_restart: true
+          when: _record_busy_defer | bool
+
+        - name: Warn that the upgrade restart was deferred because the mountpoint is in use
+          debug:
+            msg: >-
+              Skipped the restart of {{ _upgrade_unit }}: {{ client_instance.mount_point }} is in use
+              {%- if (_upgrade_recheck.stdout_lines | default([])) | length > 0 %}
+              ({{ _upgrade_recheck.stdout_lines | select('search', 'IN USE|BUSY|pod=|pid=|container=|namespace=') | list | join(' | ') }})
+              {%- endif -%}.
+              The new binary IS already updated on disk (.restart-required preserved);
+              Once idle, use {{ dingo_client_upgrade_script_path | default('/tmp/dingofs_restart_check.sh') }}
+              or re-run playbooks/client_07_upgrade.yml.
+          when:
+            - _record_busy_defer | bool
+            - not (dingo_client_hot_upgrade | default(false) | bool)
+
+        - name: Restart and verify only a client that remains idle
+          when: _run_cold_restart | bool
+          block:
+            - name: Record the upgrade restart attempt
+              import_tasks: ../../common/tasks/client_report.yml
+              vars:
+                client_report_stage: restart
+                client_report_status: started
+                client_report_reason: restarting_service
+                client_report_changed_on_disk: "{{ _upgrade_copy.changed | bool and not ansible_check_mode }}"
+                client_report_pending_restart: true
+
+            - name: Restart this client service
+              systemd:
+                name: "{{ _upgrade_unit }}"
+                state: restarted
+
+            - name: Record the start of upgraded mount verification
+              import_tasks: ../../common/tasks/client_report.yml
+              vars:
+                client_report_stage: verify
+                client_report_status: started
+                client_report_reason: verifying_restarted_mount
+                client_report_changed_on_disk: "{{ _upgrade_copy.changed | bool and not ansible_check_mode }}"
+                client_report_pending_restart: true
+
+            - name: Verify the intended DingoFS mount after restart
+              command:
+                argv: [findmnt, --kernel, --nocanonicalize, --json, --output, 'FSTYPE,SOURCE', --mountpoint, "{{ client_instance.mount_point }}"]
+              vars:
+                _mounted: "{{ (_upgraded_mount.stdout | default('{\"filesystems\":[]}', true) | from_json).filesystems }}"
+              register: _upgraded_mount
+              until:
+                - _upgraded_mount.rc == 0
+                - _mounted | length == 1
+                - _mounted[0].fstype is match('^fuse([.]|$)')
+                - _mounted[0].source == 'DingoFS:' ~ client_instance.fsname
+              retries: 10
+              delay: 3
+              changed_when: false
+
+            - name: Clear the completed restart marker
+              file:
+                path: "{{ _base_dir }}/.restart-required"
+                state: absent
 
 - name: Record the completed client upgrade
   import_tasks: ../../common/tasks/client_report.yml
@@ -173,15 +396,21 @@
     client_report_stage: complete
     client_report_status: >-
       {{ 'dry_run' if ansible_check_mode else
-         ('restart_deferred_busy' if _upgrade_pending.stat.exists
-          and not (_upgrade_reconciliation.reconciled | default(false))
-          and _upgrade_recheck.rc | default(-1) == 1 else 'completed') }}
+         ('skipped_busy_before_change' if (_hot_upgrade_precheck_blocked | bool) else
+          ('restart_deferred_busy' if (_upgrade_pending.stat.exists | default(false))
+           and not (_upgrade_reconciliation.reconciled | default(false))
+           and (_record_busy_defer | default(false) | bool) else 'completed')) }}
     client_report_reason: >-
       {{ 'check_mode' if ansible_check_mode else
-         ('restart_marker_reconciled' if _upgrade_reconciliation.reconciled | default(false) else
-          ('mount_in_use' if _upgrade_pending.stat.exists and _upgrade_recheck.rc | default(-1) == 1
-           else ('restarted' if _upgrade_pending.stat.exists else 'unchanged'))) }}
-    client_report_changed_on_disk: "{{ _upgrade_copy.changed | bool and not ansible_check_mode }}"
+         ('hot_upgrade_ineligible' if (_hot_upgrade_precheck_blocked | bool) else
+          ('restart_marker_reconciled' if (_upgrade_reconciliation.reconciled | default(false)) else
+           ('hot_upgraded' if (_hot_upgrade_completed | bool) else
+            (('hot_upgrade_aborted_resumed_old' if (_hot_upgrade_rc | int) == 10
+              else ('hot_upgrade_ineligible' if (_hot_upgrade_rc | int) == 3 else 'mount_in_use'))
+             if (_upgrade_pending.stat.exists | default(false)) and (_record_busy_defer | default(false) | bool)
+             else ('restarted' if (_upgrade_pending.stat.exists | default(false)) else 'unchanged'))))) }}
+    client_report_changed_on_disk: "{{ (_upgrade_copy.changed | default(false) | bool) and not ansible_check_mode }}"
     client_report_pending_restart: >-
-      {{ _upgrade_pending.stat.exists and not (_upgrade_reconciliation.reconciled | default(false))
-         and _upgrade_recheck.rc | default(-1) != 0 }}
+      {{ (_upgrade_pending.stat.exists | default(false))
+         and not (_upgrade_reconciliation.reconciled | default(false))
+         and (_record_busy_defer | default(false) | bool) }}
