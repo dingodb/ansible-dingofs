@@ -49,12 +49,12 @@ class HotUpgradePreflightAndMonitorTests(unittest.TestCase):
         self.cli_bin.write_text("#!/bin/sh\nexit 0\n")
         self.cli_bin.chmod(0o755)
 
-        v52_payload = (
+        v52_uds_payload = (
             b"ELF-FAKE\0fuse_hotupgrade_drain_timeout_ms\0dingo-client-state.json\0"
-            b"send tgkill SIGHUP to legacy sigwait thread\0"
+            b"hotupgrade_protocol_version\0"
         )
-        self.old_bin.write_bytes(v52_payload)
-        self.new_bin.write_bytes(v52_payload)
+        self.old_bin.write_bytes(v52_uds_payload)
+        self.new_bin.write_bytes(v52_uds_payload)
 
         self.launcher = self.base / "dingofs-mount.sh"
         self.launcher.write_text(
@@ -82,8 +82,9 @@ class HotUpgradePreflightAndMonitorTests(unittest.TestCase):
             [str(self.new_bin), "mds://10.0.0.1:7400/alayanew", str(self.mount), "--cache_store=none"],
             {"HOME": "/root"},
         )
-        self.old_version = "v5.2, ci/cd build-v5.2:955d5b0 + release"
+        self.old_version = "v5.2, ci/cd build-v5.2:adce6fb + release"
         self.new_version = "v5.2, ci/cd build-v5.2:hotupg + release"
+        self.proto_ver = 1
         self.mds_ok = True
         self.unit_type = "simple"
         self.active_state = "active"
@@ -100,21 +101,27 @@ class HotUpgradePreflightAndMonitorTests(unittest.TestCase):
         (pdir / "exe").symlink_to(exe_target)
         (pdir / "cmdline").write_bytes(("\0".join(argv) + "\0").encode())
         (pdir / "environ").write_bytes(("\0".join(f"{k}={v}" for k, v in env.items()) + "\0").encode())
-        (pdir / "task" / str(pid) / "status").write_text("SigBlk:\t0000000000000001\nSigCgt:\t0000000000000001\n")
-        (pdir / "task" / str(pid) / "syscall").write_text("202 0x0\n")
         if legacy_sigwait:
+            (pdir / "status").write_text("SigIgn:\t0000000000000000\n")
+            (pdir / "task" / str(pid) / "status").write_text("SigBlk:\t0000000000000001\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000001\n")
+            (pdir / "task" / str(pid) / "syscall").write_text("202 0x0\n")
             nr = hotupg.RT_SIGTIMEDWAIT_NR.get(os.uname().machine, 128)
             hotupg.RT_SIGTIMEDWAIT_NR[os.uname().machine] = nr
             t1 = pdir / "task" / str(pid + 1)
             t2 = pdir / "task" / str(pid + 2)
             t1.mkdir()
             t2.mkdir()
-            # Pre-main bvar_sampler: SIGHUP unmasked
+            # Pre-main bvar_sampler: ONLY 1 thread has SIGHUP unmasked (SigBlk=0)
             (t1 / "status").write_text("SigBlk:\t0000000000000000\nSigCgt:\t0000000000000001\n")
             (t1 / "syscall").write_text("35 0x0\n")
-            # Legacy graceful_signal_thread in sigwait
-            (t2 / "status").write_text("SigBlk:\t0000000000000000\nSigCgt:\t0000000000000001\n")
+            # Legacy graceful_signal_thread in sigwait (SigBlk=1 inherited from main!)
+            (t2 / "status").write_text("SigBlk:\t0000000000000001\nSigCgt:\t0000000000000001\n")
             (t2 / "syscall").write_text(f"{nr} 0x0\n")
+        else:
+            # UDS-driven handover client (PR #1150/#1151): SIGHUP is SIG_IGN, no sigwait thread
+            (pdir / "status").write_text("SigIgn:\t0000000000000001\n")
+            (pdir / "task" / str(pid) / "status").write_text("SigBlk:\t0000000000000000\nSigIgn:\t0000000000000001\nSigCgt:\t0000000000000000\n")
+            (pdir / "task" / str(pid) / "syscall").write_text("202 0x0\n")
 
     def fake_runner(self, argv, timeout=10, env=None):
         cmd = [str(x) for x in argv]
@@ -138,8 +145,10 @@ class HotUpgradePreflightAndMonitorTests(unittest.TestCase):
         stats = (
             f'pid : {self.old_pid}\n'
             f'fd_comm_path : "{self.sock_path}"\n'
-            f'dingo_version : "v5.2-955d5b0"\n'
+            f'dingo_version : "v5.2-adce6fb"\n'
         )
+        if self.proto_ver is not None:
+            stats += f'dingo_hotupgrade_protocol_version : {self.proto_ver}\n'
         return {"st_dev": 120, "st_ino": 1, "f_blocks": 1000, "stats_text": stats}, None
 
     def run_pf(self, **overrides):
@@ -182,7 +191,8 @@ class HotUpgradePreflightAndMonitorTests(unittest.TestCase):
         self.assertFalse(res2["eligible"])
         self.assertEqual(res2["reason"], "old_binary_missing_v5_2_handover_protocol")
 
-    def test_preflight_blocks_unpatched_candidate_against_legacy_sigwait_old_process(self):
+    def test_preflight_blocks_uds_only_candidate_against_legacy_sigwait_old_process(self):
+        self.proto_ver = None
         self._make_proc_entry(
             self.old_pid,
             self.old_bin,
@@ -190,13 +200,22 @@ class HotUpgradePreflightAndMonitorTests(unittest.TestCase):
             {"HOME": "/root"},
             legacy_sigwait=True,
         )
-        # Candidate WITH tgkill fix succeeds
-        self.assertTrue(self.run_pf()["eligible"])
-        # Unpatched v5.2-955d5b0 candidate WITHOUT tgkill fix is rejected before killing old_pid!
-        self.new_bin.write_bytes(b"ELF\0fuse_hotupgrade_drain_timeout_ms\0dingo-client-state.json\0")
+        # UDS-only candidate (PR #1150/#1151, no SIGHUP/tgkill) against legacy sigwait v5.2
+        # must be rejected in preflight before touching UDS so Ansible cold-upgrades or stages cleanly!
         res = self.run_pf()
         self.assertFalse(res["eligible"])
-        self.assertEqual(res["reason"], "candidate_missing_sighup_tgkill_fix_for_legacy_v5_2")
+        self.assertEqual(res["reason"], "old_binary_uses_legacy_sighup_handover_cold_upgrade_first")
+        # Even in --daemonize mode (zero unmasked SIGHUP threads, only sigwait), still rejected cleanly!
+        shutil.rmtree(self.proc / str(self.old_pid) / "task" / str(self.old_pid + 1))
+        res_daemon = self.run_pf()
+        self.assertFalse(res_daemon["eligible"])
+        self.assertEqual(res_daemon["reason"], "old_binary_uses_legacy_sighup_handover_cold_upgrade_first")
+        # Candidate explicitly carrying tgkill bridge marker remains allowed if ever used
+        self.new_bin.write_bytes(
+            b"ELF\0fuse_hotupgrade_drain_timeout_ms\0dingo-client-state.json\0"
+            b"send tgkill SIGHUP to legacy sigwait thread\0"
+        )
+        self.assertTrue(self.run_pf()["eligible"])
 
     def test_preflight_rejects_topology_mds_and_memory_hazards(self):
         res_mds_mismatch = self.run_pf(mds_addrs="10.0.0.9:7400")
