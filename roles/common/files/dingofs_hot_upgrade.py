@@ -292,16 +292,28 @@ def parse_series_tuple(series):
     return int(parts[0]), int(parts[1])
 
 
-def old_has_unsafe_legacy_sigwait(old_pid, proc=Path("/proc")):
-    """Return True if old_pid uses sigwait(SIGHUP) alongside an unmasked SIGHUP thread."""
+def old_has_unsafe_legacy_sigwait(old_pid, proto_ver=None, proc=Path("/proc")):
+    """Return True if old_pid uses legacy SIGHUP/sigwait handover instead of UDS-driven handover."""
+    if proto_ver is not None and proto_ver >= 1:
+        return False
     arch = os.uname().machine
     sigwait_nr = RT_SIGTIMEDWAIT_NR.get(arch)
     task_dir = proc / str(old_pid) / "task"
     if not task_dir.is_dir():
         return False
     has_sigwait = False
-    unmasked_count = 0
-    has_caught_sighup = False
+    sighup_ignored = False
+    for status_candidate in (proc / str(old_pid) / "status", task_dir / str(old_pid) / "status"):
+        try:
+            for line in status_candidate.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("SigIgn:"):
+                    if (int(line.split()[1], 16) & 0x1) != 0:
+                        sighup_ignored = True
+                    break
+            if sighup_ignored:
+                break
+        except (OSError, ValueError, IndexError):
+            pass
     for entry in task_dir.iterdir():
         if not entry.name.isdigit():
             continue
@@ -310,21 +322,14 @@ def old_has_unsafe_legacy_sigwait(old_pid, proc=Path("/proc")):
                 sc = (entry / "syscall").read_text(encoding="utf-8", errors="replace").split()
                 if sc and int(sc[0]) == sigwait_nr:
                     has_sigwait = True
+                    break
             except (OSError, ValueError):
                 pass
-        try:
-            for line in (entry / "status").read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.startswith("SigBlk:"):
-                    mask = int(line.split()[1], 16)
-                    if (mask & 0x1) == 0:
-                        unmasked_count += 1
-                elif line.startswith("SigCgt:"):
-                    cgt = int(line.split()[1], 16)
-                    if (cgt & 0x1) != 0:
-                        has_caught_sighup = True
-        except (OSError, ValueError, IndexError):
-            pass
-    return has_sigwait and has_caught_sighup and unmasked_count > 1
+    if has_sigwait:
+        return True
+    if sighup_ignored:
+        return False
+    return proto_ver is None
 
 
 def normalize_subdir(subdir):
@@ -568,10 +573,10 @@ def preflight(
         report["reason"] = f"cross_series_forbidden:{old_series}->{new_series}"
         return report
 
-    if old_has_unsafe_legacy_sigwait(old_pid, proc=proc):
+    if old_has_unsafe_legacy_sigwait(old_pid, proto_ver=proto_ver, proc=proc):
         report["old_legacy_sigwait"] = True
         if not binary_has_markers(candidate_bin, (LEGACY_SIGWAIT_SAFE_MARKER,)):
-            report["reason"] = "candidate_missing_sighup_tgkill_fix_for_legacy_v5_2"
+            report["reason"] = "old_binary_uses_legacy_sighup_handover_cold_upgrade_first"
             return report
     else:
         report["old_legacy_sigwait"] = False
