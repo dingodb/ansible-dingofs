@@ -88,6 +88,7 @@ class HotUpgradePreflightAndMonitorTests(unittest.TestCase):
         self.mds_ok = True
         self.unit_type = "simple"
         self.active_state = "active"
+        self.main_pid = None
 
     def _cleanup_sock(self):
         self.sock.close()
@@ -126,9 +127,10 @@ class HotUpgradePreflightAndMonitorTests(unittest.TestCase):
     def fake_runner(self, argv, timeout=10, env=None):
         cmd = [str(x) for x in argv]
         if cmd[0] == "systemctl" and cmd[1] == "show":
+            main_pid = self.main_pid if self.main_pid is not None else self.old_pid
             out = (
                 f"Type={self.unit_type}\nActiveState={self.active_state}\nSubState=running\n"
-                f"MainPID={self.old_pid}\nLoadState=loaded\nFragmentPath=/etc/systemd/system/dingofs-mount-alayanew.service\n"
+                f"MainPID={main_pid}\nLoadState=loaded\nFragmentPath=/etc/systemd/system/dingofs-mount-alayanew.service\n"
             )
             return subprocess.CompletedProcess(cmd, 0, out, "")
         if cmd[0] == "findmnt":
@@ -177,6 +179,14 @@ class HotUpgradePreflightAndMonitorTests(unittest.TestCase):
         self.active_state = "reloading"
         self.assertFalse(self.run_pf(allow_reloading=False)["eligible"])
         self.assertTrue(self.run_pf(allow_reloading=True)["eligible"])
+
+    def test_preflight_routes_forking_unit_with_mismatched_main_pid_to_cutover(self):
+        self.unit_type = "forking"
+        self.main_pid = self.old_pid - 1
+        res = self.run_pf()
+        self.assertTrue(res["eligible"], res)
+        self.assertEqual(res["main_pid"], self.main_pid)
+        self.assertEqual(res["mode"], "cutover_from_simple")
 
     def test_preflight_rejects_v5_1_even_when_fd_comm_path_exists(self):
         # v5.1 also exposed fd_comm_path in .stats, so both ELF marker and version series must gate it.
@@ -437,6 +447,163 @@ class HotUpgradeAnsibleIntegrationTests(unittest.TestCase):
             )
             self.assertNotEqual(res_post_fail.returncode, 0)
             self.assertIn("CRITICAL: Hot upgrade failed after checkpoint", res_post_fail.stdout + res_post_fail.stderr)
+
+    def test_rendered_mount_script_preserves_pid_and_extracts_cleanly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "client"
+            mnt = root / "mnt"
+            logs = root / "logs"
+            fakebin = root / "fakebin"
+            (base / "bin").mkdir(parents=True)
+            mnt.mkdir()
+            logs.mkdir()
+            fakebin.mkdir()
+
+            # Fake numactl that execs the target binary directly (just like real numactl)
+            numactl = fakebin / "numactl"
+            numactl.write_text(
+                "#!/bin/sh\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  case \"$1\" in --cpunodebind=*|--preferred=*|--membind=*) shift ;; *) break ;; esac\n"
+                "done\n"
+                "exec \"$@\"\n"
+            )
+            numactl.chmod(0o755)
+
+            # Fake mountpoint/umount/dingo: when FAKE_MOUNTED=1, any unmount attempt fails loudly
+            (fakebin / "mountpoint").write_text(
+                "#!/bin/sh\n[ \"${FAKE_MOUNTED:-1}\" = 1 ] && exit 0 || exit 1\n"
+            )
+            (fakebin / "mountpoint").chmod(0o755)
+            (fakebin / "umount").write_text("#!/bin/sh\necho UMOUNT_CALLED >&2\nexit 99\n")
+            (fakebin / "umount").chmod(0o755)
+            dingo_cli = base / "bin/dingo"
+            dingo_cli.write_text(
+                "#!/bin/sh\n[ \"${FAKE_MOUNTED:-1}\" = 1 ] && { echo DINGO_CALLED >&2; exit 99; }\nexit 0\n"
+            )
+            dingo_cli.chmod(0o755)
+
+            pid_record = root / "recorded_pids"
+            fake_client = base / "bin/dingo-client"
+            fake_client.write_text(
+                "#!" + sys.executable + "\n"
+                "import os, pathlib, sys, time\n"
+                "pid = os.getpid()\n"
+                f"pathlib.Path({str(pid_record)!r}).open('a').write(f'{{pid}}\\n')\n"
+                f"pathlib.Path({str(mnt / '.stats')!r}).write_text(f'pid : {{pid}}\\n')\n"
+                "if os.environ.get('FAKE_SLEEP', '0') != '0':\n"
+                "    time.sleep(float(os.environ['FAKE_SLEEP']))\n"
+            )
+            fake_client.chmod(0o755)
+
+            variables = yaml.safe_load((REPO / "roles/dingo_client/defaults/main.yml").read_text())
+            variables.update(
+                ansible_connection="local",
+                ansible_become=False,
+                ansible_python_interpreter=sys.executable,
+                dingo_client_base_dir=str(base),
+                dingo_client_mount_point=str(mnt),
+                dingo_client_log_dir=str(logs),
+                dingo_client_ld_preload="",
+                dingo_client_pin_cpu=False,
+                dingo_client_use_rdma=False,
+                dingo_client_mount_check_enabled=False,
+                dingo_client_numactl_enabled=True,
+                dingo_client_numactl_node_effective="0",
+            )
+            launcher = base / "dingofs-mount.sh"
+            play = [
+                {
+                    "hosts": "localhost",
+                    "gather_facts": False,
+                    "vars": variables,
+                    "tasks": [
+                        {
+                            "template": {
+                                "src": str(REPO / "roles/dingo_client/templates/dingofs-mount.sh.j2"),
+                                "dest": str(launcher),
+                                "mode": "0755",
+                            }
+                        }
+                    ],
+                }
+            ]
+            play_path = root / "render.yml"
+            play_path.write_text(yaml.safe_dump(play))
+            res_render = subprocess.run(
+                ["ansible-playbook", "-i", "localhost,", str(play_path)],
+                cwd=REPO,
+                env=dict(os.environ, ANSIBLE_CONFIG=str(REPO / "ansible.cfg")),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res_render.returncode, 0, res_render.stdout + res_render.stderr)
+            subprocess.run(["/bin/bash", "-n", str(launcher)], check=True)
+
+            # Verify extract_launch_shell_snippet handles run_dingo_client() cleanly
+            meta = hotupg.parse_mount_script_metadata(launcher)
+            self.assertTrue(meta["supports_handover_spawn"])
+            self.assertTrue(meta["supports_handover_exec"])
+            self.assertTrue(meta["supports_daemon_pidfile"])
+            assign_block, cmd_block = hotupg.extract_launch_shell_snippet(launcher)
+            self.assertNotIn("}", [line.strip() for line in cmd_block.splitlines()])
+            self.assertNotIn("--handover-spawn", cmd_block)
+            extracted = root / "extracted.sh"
+            extracted.write_text("#!/usr/bin/env bash\n" + assign_block + "\n" + cmd_block + "\n")
+            subprocess.run(["/bin/bash", "-n", str(extracted)], check=True)
+
+            env = dict(os.environ, PATH=str(fakebin) + ":" + os.environ["PATH"])
+
+            # 1. --handover-spawn: printed $! must match the actual dingo-client PID
+            pid_record.unlink(missing_ok=True)
+            res_spawn = subprocess.run(
+                ["/bin/bash", str(launcher), "--handover-spawn"],
+                env=dict(env, FAKE_SLEEP="0.3"),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_spawn.returncode, 0, res_spawn.stderr)
+            spawned_pid = int(res_spawn.stdout.strip().splitlines()[-1])
+            for _ in range(30):
+                if pid_record.exists() and pid_record.read_text().strip():
+                    break
+                import time
+                time.sleep(0.05)
+            actual_pids = [int(x) for x in pid_record.read_text().splitlines() if x.strip()]
+            self.assertEqual(actual_pids, [spawned_pid])
+
+            # 2. --daemon-pidfile: pidfile must match actual dingo-client PID
+            pid_record.unlink(missing_ok=True)
+            (mnt / ".stats").unlink(missing_ok=True)
+            pidfile = root / "mount.pid"
+            res_daemon = subprocess.run(
+                ["/bin/bash", str(launcher), "--daemon-pidfile", str(pidfile)],
+                env=dict(env, FAKE_SLEEP="1.5", FAKE_MOUNTED="0"),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_daemon.returncode, 0, res_daemon.stdout + res_daemon.stderr)
+            daemon_pid = int(pidfile.read_text().strip())
+            actual_daemon_pids = [int(x) for x in pid_record.read_text().splitlines() if x.strip()]
+            self.assertEqual(actual_daemon_pids, [daemon_pid])
+
+            # 3. --handover-exec: execs directly into dingo-client with identical PID and skips umount
+            pid_record.unlink(missing_ok=True)
+            proc = subprocess.Popen(
+                ["/bin/bash", str(launcher), "--handover-exec"],
+                env=dict(env, FAKE_SLEEP="0"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            out, err = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 0, out + err)
+            exec_pids = [int(x) for x in pid_record.read_text().splitlines() if x.strip()]
+            self.assertEqual(exec_pids, [proc.pid])
 
 
 if __name__ == "__main__":
