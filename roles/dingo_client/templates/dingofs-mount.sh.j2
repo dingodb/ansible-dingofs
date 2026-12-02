@@ -24,9 +24,9 @@ if [ ! -d "${g_mnt}" ]; then
     mkdir -p "${g_mnt}"
 fi
 
-# Skip pre-unmount during FUSE fd-handover spawn or authorized cutover start.
+# Skip pre-unmount during FUSE fd-handover spawn, bridge exec, or authorized cutover start.
 _skip_pre_unmount=false
-if [ "${_dingo_mode}" = "--handover-spawn" ]; then
+if [ "${_dingo_mode}" = "--handover-spawn" ] || [ "${_dingo_mode}" = "--handover-exec" ]; then
     _skip_pre_unmount=true
 elif [ "${_dingo_mode}" = "--daemon-pidfile" ] && [ -f "/run/dingofs/allow-start-handover-{{ _svc_name }}" ]; then
     rm -f "/run/dingofs/allow-start-handover-{{ _svc_name }}"
@@ -95,7 +95,7 @@ fi
 # newline right after a template tag, so an if-block here would glue the lines
 # together without a working backslash continuation.
 run_dingo_client() {
-LD_PRELOAD={{ dingo_client_ld_preload }} \
+exec env LD_PRELOAD={{ dingo_client_ld_preload }} \
     {{ (_numactl ~ ' ') if (_numactl | length) > 0 else '' }}${g_fuse} "mds://${g_mdsaddr}/${g_fsname}" "${g_mnt}" \
     --log_dir=${g_log} \
     --log_level={{ dingo_client_log_level }} \
@@ -126,6 +126,11 @@ LD_PRELOAD={{ dingo_client_ld_preload }} \
 
 }
 
+if [ "${_dingo_mode}" = "--handover-exec" ]; then
+    mkdir -p "${g_log}"
+    run_dingo_client
+fi
+
 if [ "${_dingo_mode}" = "--handover-spawn" ]; then
     mkdir -p "${g_log}"
     run_dingo_client >>"${g_log}/hot-upgrade-stdout.log" 2>&1 </dev/null &
@@ -137,7 +142,7 @@ if [ "${_dingo_mode}" = "--daemon-pidfile" ]; then
     mkdir -p "$(dirname "${_dingo_pidfile}")" "${g_log}"
     run_dingo_client >>"${g_log}/hot-upgrade-stdout.log" 2>&1 </dev/null &
     _child=$!
-    for _i in $(seq 1 300); do
+    for _i in $(seq 1 600); do
         if [ -r "${g_mnt}/.stats" ] && grep -qE "^pid *: *${_child}$" "${g_mnt}/.stats" 2>/dev/null; then
             printf '%s\n' "${_child}" > "${_dingo_pidfile}.tmp"
             mv -f "${_dingo_pidfile}.tmp" "${_dingo_pidfile}"

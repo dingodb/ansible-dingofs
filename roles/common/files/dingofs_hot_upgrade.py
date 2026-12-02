@@ -403,6 +403,7 @@ def parse_mount_script_metadata(launcher_path):
         "cache_store": cache_store_match.group(1) if cache_store_match else "none",
         "pool_mb": pool_mb,
         "supports_handover_spawn": "--handover-spawn" in text,
+        "supports_handover_exec": "--handover-exec" in text,
         "supports_daemon_pidfile": "--daemon-pidfile" in text,
     }
 
@@ -526,6 +527,10 @@ def preflight(
     report["fd_comm_path"] = comm_path
     report["stats_version"] = stats_ver
     report["protocol_version"] = proto_ver
+    main_pid = int(props.get("MainPID") or 0)
+    report["main_pid"] = main_pid
+    if unit_type == "forking" and main_pid != old_pid:
+        report["mode"] = "cutover_from_simple"
 
     old_proc = proc / str(old_pid)
     if not old_proc.is_dir():
@@ -650,10 +655,14 @@ def extract_launch_shell_snippet(launcher_path):
     lines = Path(launcher_path).read_text(encoding="utf-8", errors="replace").splitlines()
     assigns = []
     cmd_start = None
+    in_run_fn = False
     for idx, line in enumerate(lines):
         stripped = line.strip()
         if SHELL_ASSIGN_RE.match(stripped):
             assigns.append(line)
+        if stripped.startswith("run_dingo_client()") and "{" in stripped:
+            in_run_fn = True
+            continue
         if cmd_start is None and (
             stripped.startswith("LD_PRELOAD=")
             or stripped.startswith("exec env LD_PRELOAD=")
@@ -669,7 +678,11 @@ def extract_launch_shell_snippet(launcher_path):
     assigns.append(
         f'if [ -d "{lib_dir}" ]; then export LD_LIBRARY_PATH="{lib_dir}${{LD_LIBRARY_PATH:+:${{LD_LIBRARY_PATH}}}}"; fi'
     )
-    cmd_lines = lines[cmd_start:]
+    cmd_lines = []
+    for line in lines[cmd_start:]:
+        if in_run_fn and line.strip() == "}":
+            break
+        cmd_lines.append(line)
     return "\n".join(assigns) + "\n", "\n".join(cmd_lines)
 
 
@@ -848,7 +861,7 @@ if [ "${{_dingo_mode}}" = "--daemon-pidfile" ] && [ -f "{allow_file}" ]; then
     ( {cmd_block}
     ) >>"${{g_log}}/hot-upgrade-stdout.log" 2>&1 </dev/null &
     _child=$!
-    for _i in $(seq 1 300); do
+    for _i in $(seq 1 600); do
         if [ -r "${{g_mnt}}/.stats" ] && grep -qE "^pid *: *${{_child}}$" "${{g_mnt}}/.stats" 2>/dev/null; then
             printf '%s\\n' "${{_child}}" > "${{_dingo_pidfile}}.tmp"
             mv -f "${{_dingo_pidfile}}.tmp" "${{_dingo_pidfile}}"
@@ -868,7 +881,10 @@ fi
         for idx, line in enumerate(lines):
             s = line.strip()
             if cmd_start is None and not s.startswith("g_fuse=") and (
-                s.startswith("LD_PRELOAD=") or "${g_fuse}" in s or '"${g_fuse}"' in s
+                s.startswith("LD_PRELOAD=")
+                or s.startswith("exec env LD_PRELOAD=")
+                or "${g_fuse}" in s
+                or '"${g_fuse}"' in s
             ):
                 cmd_start = idx
                 break
@@ -879,7 +895,7 @@ fi
     ( {tail_cmd}
     ) >>"${{g_log}}/hot-upgrade-stdout.log" 2>&1 </dev/null &
     _child=$!
-    for _i in $(seq 1 300); do
+    for _i in $(seq 1 600); do
         if [ -r "${{g_mnt}}/.stats" ] && grep -qE "^pid *: *${{_child}}$" "${{g_mnt}}/.stats" 2>/dev/null; then
             printf '%s\\n' "${{_child}}" > "${{_dingo_pidfile}}.tmp"
             mv -f "${{_dingo_pidfile}}.tmp" "${{_dingo_pidfile}}"
@@ -1012,10 +1028,15 @@ def cutover_from_simple(args, pf):
 
     bridge_script = DEFAULT_RUNTIME_DIR / f"bridge-{unit_stem(unit)}.sh"
     try:
-        assign_block, cmd_block = extract_launch_shell_snippet(base_dir / "dingofs-mount.sh")
-        bridge_cmd = "#!/usr/bin/env bash\nset -euo pipefail\n" + assign_block + "\n" + cmd_block + "\n"
-        atomic_write_text(bridge_script, bridge_cmd, mode=0o755)
+        meta = parse_mount_script_metadata(base_dir / "dingofs-mount.sh")
         dingo_base_env = pf.get("dingofs_base_dir") or os.environ.get("DINGOFS_BASE_DIR") or ""
+        if meta.get("supports_handover_exec"):
+            bridge_argv = ["/bin/bash", str(base_dir / "dingofs-mount.sh"), "--handover-exec"]
+        else:
+            assign_block, cmd_block = extract_launch_shell_snippet(base_dir / "dingofs-mount.sh")
+            bridge_cmd = "#!/usr/bin/env bash\nset -euo pipefail\n" + assign_block + "\n" + cmd_block + "\n"
+            atomic_write_text(bridge_script, bridge_cmd, mode=0o755)
+            bridge_argv = ["/bin/bash", str(bridge_script)]
         res = run_cmd(
             [
                 "systemd-run",
@@ -1028,8 +1049,7 @@ def cutover_from_simple(args, pf):
                     if dingo_base_env
                     else []
                 ),
-                "/bin/bash",
-                str(bridge_script),
+                *bridge_argv,
             ],
             timeout=15,
         )
