@@ -149,6 +149,40 @@
           [ -n "$mnt" ] && mountpoint -q "$mnt" 2>/dev/null || continue
           grep -oE -- '--cpuset=[^ ]+' "$sh" 2>/dev/null | head -1 | sed 's/^--cpuset=//'
         done
+        for proc_dir in /proc/[0-9]*; do
+          [ -r "$proc_dir/cmdline" ] || continue
+          exe=$(readlink "$proc_dir/exe" 2>/dev/null || true)
+          exe_base="${exe##*/}"
+          exe_base="${exe_base% (deleted)}"
+          tr '\0' '\n' < "$proc_dir/cmdline" 2>/dev/null | awk -v exe_base="$exe_base" '
+            function is_cache(n) { return (n == "dingo-cache" || index(n, "dingo-cache-") == 1) }
+            NR == 1 {
+              arg0 = $0
+              sub(/^.*\//, "", arg0)
+              if (!is_cache(arg0) && !is_cache(exe_base)) exit
+              matched = 1
+              next
+            }
+            matched && want_ff { print "FF:" $0; want_ff = 0; next }
+            matched && want_cs { print "CS:" $0; want_cs = 0; next }
+            matched && ($0 == "--flagfile" || $0 == "-flagfile") { want_ff = 1; next }
+            matched && ($0 ~ /^--?flagfile=/) { sub(/^--?flagfile=/, "", $0); print "FF:" $0; next }
+            matched && ($0 == "--cpuset" || $0 == "-cpuset") { want_cs = 1; next }
+            matched && ($0 ~ /^--?cpuset=/) { sub(/^--?cpuset=/, "", $0); print "CS:" $0; next }
+          '
+        done | sort -u | while IFS= read -r entry; do
+          case "$entry" in
+            CS:*)
+              printf '%s\n' "${entry#CS:}"
+              ;;
+            FF:*)
+              conf="${entry#FF:}"
+              [ -r "$conf" ] || continue
+              grep -Eq '^--pin_cpu=false([[:space:]]|$)' "$conf" 2>/dev/null && continue
+              grep -oE -- '^--cpuset=[^ ]+' "$conf" 2>/dev/null | head -1 | sed 's/^--cpuset=//'
+              ;;
+          esac
+        done
       register: _client_other_mounted_cpusets
       changed_when: false
 

@@ -144,6 +144,19 @@ def thread_claims(process, online, minimum):
     return owners
 
 
+def is_dingo_peer(executable, argv):
+    names = []
+    if executable:
+        names.append(os.path.basename(executable))
+    if argv:
+        names.append(os.path.basename(argv[0]))
+    return any(
+        name in ('dingo-client', 'dingo-cache')
+        or name.startswith(('dingo-client-', 'dingo-cache-'))
+        for name in names
+    )
+
+
 def process_claims(args, online, minimum):
     claims = {}
     self_matches = 0
@@ -151,11 +164,17 @@ def process_claims(args, online, minimum):
     for process in Path('/proc').iterdir():
         if not process.name.isdigit() or int(process.name) == os.getpid():
             continue
+        executable = ''
+        argv = []
         try:
             raw = (process / 'cmdline').read_bytes()
             if not raw:
                 if process_state(process)[1] <= 1:
                     continue  # kernel threads and fully exited user processes
+                try:
+                    executable = re.sub(r' \(deleted\)$', '', os.readlink(process / 'exe'))
+                except OSError:
+                    executable = ''
                 # The thread-group leader exited and took its argv (and mm)
                 # with it, but surviving workers still report the CPUs they
                 # own. Claim those rather than failing the whole host.
@@ -173,6 +192,11 @@ def process_claims(args, online, minimum):
                     if os.path.realpath(executable) == self_exe:
                         self_matches += 1
                         continue
+                else:
+                    try:
+                        executable = re.sub(r' \(deleted\)$', '', os.readlink(process / 'exe'))
+                    except OSError:
+                        executable = ''
                 try:
                     explicit = declared_cpus(argv)
                 except ValueError as error:
@@ -182,10 +206,11 @@ def process_claims(args, online, minimum):
             if not process_alive(process):
                 continue
             raise ValueError('CPU ownership incomplete for live pid=' + process.name) from error
+        peer_prefix = 'dingo-peer ' if is_dingo_peer(executable, argv) else ''
         for cpu in explicit:
-            claims.setdefault(cpu, set()).add('process ' + process.name + ' --cpuset')
+            claims.setdefault(cpu, set()).add(peer_prefix + 'process ' + process.name + ' --cpuset')
         for cpu, (count, tids) in affinities.items():
-            reason = 'thread-affinity pid=%s tids=%s' % (process.name, ','.join(sorted(tids, key=int)))
+            reason = peer_prefix + 'thread-affinity pid=%s tids=%s' % (process.name, ','.join(sorted(tids, key=int)))
             if count > len(tids):
                 reason += ' (+%s more)' % (count - len(tids))
             claims.setdefault(cpu, set()).add(reason)
@@ -259,6 +284,19 @@ def choose(nodes, siblings, unavailable, shards, preferred, preferred_only=False
     return node, cores[node][-shards:] if len(cores[node]) >= shards else [], cores[node]
 
 
+def forced_priority(core, siblings, claims):
+    """Rank candidate cores for --force so free/external-workload cores beat DingoFS peers."""
+    reasons = set().union(*(claims.get(cpu, ()) for cpu in siblings[core]))
+    non_busy = {reason for reason in reasons if not reason.startswith('busy ')}
+    if not non_busy:
+        return 0
+    if any(reason.startswith('dingo-peer ') for reason in non_busy):
+        return 3
+    if any(reason.startswith(('kernel-isolated', 'kubelet-reserved', 'kubelet-exclusive')) for reason in non_busy):
+        return 2
+    return 1
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('-s', dest='shards', type=int, default=8)
@@ -313,7 +351,7 @@ def main():
         excluded = expand(args.exclude)
         forced_node, candidates, all_cores = choose(nodes, siblings, excluded, args.shards, args.node, args.preferred_only)
         if candidates:
-            selected = sorted(all_cores, key=lambda c: (max(usage.get(s, 0) for s in siblings[c]), -c))[:args.shards]
+            selected = sorted(all_cores, key=lambda c: (forced_priority(c, siblings, claims), max(usage.get(s, 0) for s in siblings[c]), -c))[:args.shards]
             forced = set().union(*(siblings[c] for c in selected)) if args.siblings else set(selected)
     print('FORCED=' + (compact(forced) or 'NONE'))
     print('FORCED_NODE=' + str(forced_node))

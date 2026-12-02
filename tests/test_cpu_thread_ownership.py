@@ -238,6 +238,73 @@ class ThreadOwnershipTests(unittest.TestCase):
         self.assertIn('(+96 more)', reason)
         self.assertLess(len(reason), 140)
 
+    def test_force_prefers_external_workloads_over_dingo_peers(self):
+        self.process(pid=900003, exe='/usr/bin/sglang', argv=['python3', '-m', 'sglang'], threads={900003: '0-3', 900004: '0', 900005: '2'})
+        self.process(pid=900010, exe='/root/dingofs/dingo-cache/v5.2-tikv/dingo-cache-tkv', argv=['/root/dingofs/dingo-cache/v5.2-tikv/dingo-cache-tkv'], threads={900010: '0-3', 900011: '2'})
+        usage = {0: 50.0, 1: 0.0, 2: 0.0, 3: 0.0}
+        orig_collect = self.code['collect']
+        def collect_with_usage(args):
+            online, nodes, siblings, claims, _ = orig_collect(args)
+            return online, nodes, siblings, claims, usage
+        with patch.dict(self.code, Path=self.fixture.mapped_path, collect=collect_with_usage):
+            rc, output = self.run_main(['--no-busy', '--force', '--preferred-only', '-n', '0', '-s', '1', '--self-exe', self.args.self_exe])
+        self.assertEqual(rc, 2)
+        self.assertIn('FORCED=0\n', output)
+
+    def test_force_prefers_unclaimed_busy_cores_over_dingo_peers(self):
+        self.process(pid=900010, exe='/root/dingofs/dingo-cache/v5.2/dingo-cache', argv=['/root/dingofs/dingo-cache/v5.2/dingo-cache'], threads={900010: '0-3', 900011: '2'})
+        online, nodes, siblings, claims, _ = self.collect()
+        claims.setdefault(0, set()).add('busy 45.0%')
+        snapshot = (online, nodes, siblings, claims, {0: 45.0, 1: 0.0, 2: 0.0, 3: 0.0})
+        out = io.StringIO()
+        with patch.dict(self.code, collect=lambda args: snapshot), \
+                patch.object(sys, 'argv', ['cpuset-detect', '--force', '--preferred-only', '-n', '0', '-s', '1']), \
+                contextlib.redirect_stdout(out):
+            rc = self.code['main']()
+        self.assertEqual(rc, 2)
+        self.assertIn('FORCED=0\n', out.getvalue())
+
+    def test_force_ranks_external_workloads_above_kubelet_reserved_and_dingo_peers(self):
+        siblings = {0: {0, 1}, 2: {2, 3}, 4: {4, 5}, 6: {6, 7}}
+        claims = {
+            0: {'busy 65.0%'},
+            2: {'thread-affinity pid=10 tids=11'},
+            4: {'kubelet-reserved'},
+            6: {'dingo-peer thread-affinity pid=20 tids=21'},
+        }
+        fp = self.code['forced_priority']
+        self.assertEqual(fp(0, siblings, claims), 0)
+        self.assertEqual(fp(2, siblings, claims), 1)
+        self.assertEqual(fp(4, siblings, claims), 2)
+        self.assertEqual(fp(6, siblings, claims), 3)
+
+    def test_client_sibling_collection_parses_running_dingo_cache_flagfile(self):
+        import yaml
+        tasks = yaml.safe_load((REPO / 'roles/dingo_client/tasks/instance_configure.yml').read_text())
+        block = next(t for t in tasks if t.get('name', '').startswith('Resolve cpuset for'))
+        collect_task = next(t for t in block['block'] if t.get('name', '').startswith('Collect cpusets from other active mount scripts'))
+        proc_dir = self.root / 'mockproc'
+        (proc_dir / '1001').mkdir(parents=True)
+        (proc_dir / '1001/exe').symlink_to('/root/dingofs/dingo-cache/v5.2-tikv/dingo-cache-tkv')
+        conf_ok = self.root / 'cache-ok.conf'
+        conf_ok.write_text('--pin_cpu=true\n--cpuset=40-47\n')
+        (proc_dir / '1001/cmdline').write_bytes(b'/root/dingofs/dingo-cache/v5.2-tikv/dingo-cache-tkv\0--flagfile\0' + os.fsencode(str(conf_ok)) + b'\0')
+        (proc_dir / '1002').mkdir(parents=True)
+        (proc_dir / '1002/exe').symlink_to('/root/dingofs/dingo-cache/v5.2/dingo-cache')
+        conf_nopin = self.root / 'cache-nopin.conf'
+        conf_nopin.write_text('--pin_cpu=false\n--cpuset=0-7\n')
+        (proc_dir / '1002/cmdline').write_bytes(b'/root/dingofs/dingo-cache/v5.2/dingo-cache\0--flagfile=' + os.fsencode(str(conf_nopin)) + b'\0--cpuset=8-15\0')
+        (proc_dir / '1003').mkdir(parents=True)
+        (proc_dir / '1003/exe').symlink_to('/usr/bin/python3')
+        (proc_dir / '1003/cmdline').write_bytes(b'python3\0--cpuset=16-23\0')
+        script = collect_task['shell']
+        script = script.replace('{{ dingo_client_base_dir }}', str(self.root / 'missing-client'))
+        script = script.replace("{{ dingo_client_scripts_processed | default([]) | join(' ') }}", '')
+        script = script.replace('/root/dingofs/dingo-client/*/dingofs-mount.sh', str(self.root / 'missing-clients/*/dingofs-mount.sh'))
+        script = script.replace('/proc/[0-9]*', str(proc_dir) + '/[0-9]*')
+        res = subprocess.run(['/bin/bash', '-c', script], text=True, capture_output=True, check=True)
+        self.assertEqual(sorted(line for line in res.stdout.splitlines() if line), ['40-47', '8-15'])
+
 
 @unittest.skipUnless(sys.platform.startswith('linux') and hasattr(os, 'sched_setaffinity'), 'requires Linux thread affinity')
 class LinuxThreadIntegrationTests(unittest.TestCase):
