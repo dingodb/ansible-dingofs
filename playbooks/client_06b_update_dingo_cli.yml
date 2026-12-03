@@ -1,0 +1,112 @@
+---
+# Playbook: Update per-instance `bin/dingo` CLI binaries without restarting dingo-client.
+# Safe on BUSY mounts: replaces only existing <base_dir>/bin/dingo files,
+# never creates .restart-required or directories, and never restarts services.
+- name: Update per-instance dingo CLI binary
+  hosts: "{{ target_hosts | default('client_servers') }}"
+  remote_user: root
+  become: false
+  gather_facts: false
+  vars:
+    _cli_src: >-
+      {{ dingo_client_dingo_bin_local_src
+         | default(dingo_cli_latest_pkg_path | default('', true), true)
+         | string | trim }}
+  tasks:
+    - name: Validate and select dingo-client instances
+      vars:
+        _play_clients: "{{ dingo_clients if (dingo_clients is defined and 'dingo_clients' not in hostvars[inventory_hostname]) else none }}"
+        _default_client: >-
+          {{ {'fsname': dingo_client_fsname, 'mount_point': dingo_client_mount_point}
+             if (dingo_client_fsname is defined and dingo_client_mount_point is defined) else none }}
+        _host_clients: "{{ dingo_clients if dingo_clients is defined else ([_default_client] if _default_client is not none else []) }}"
+        _suffix: "{{ dingo_client_version_suffix | default('') }}"
+      set_fact:
+        _cli_play_plan: >-
+          {{ ansible_play_hosts_all | dingo_client_validate_play(
+               hostvars, only=dingo_client_only | default(''), include_disabled=false,
+               play_clients=_play_clients, default_client=_default_client, default_version_suffix=_suffix) }}
+        _cli_selection: >-
+          {{ _host_clients | dingo_client_select(only=dingo_client_only | default(''),
+               version_suffix=_suffix, include_disabled=false) }}
+
+    - name: Fail if dingo_client_only matches no enabled client in this play
+      assert:
+        that:
+          - _cli_play_plan.valid | bool
+        fail_msg: "{{ _cli_play_plan.error }}"
+
+    - name: Require a configured dingo CLI source path on the controller
+      assert:
+        that:
+          - _cli_src | length > 0
+        fail_msg: >-
+          Set dingo_client_dingo_bin_local_src or dingo_cli_latest_pkg_path on
+          the controller before running client_06b_update_dingo_cli.yml.
+      run_once: true
+
+    - name: Inspect the candidate dingo CLI binary on the controller
+      delegate_to: localhost
+      become: false
+      stat:
+        path: "{{ _cli_src }}"
+        follow: true
+      register: _cli_src_stat
+      run_once: true
+
+    - name: Require a readable dingo CLI binary on the controller
+      assert:
+        that:
+          - _cli_src_stat.stat.isreg | default(false)
+        fail_msg: "Candidate dingo CLI binary not found on the control node: {{ _cli_src }}."
+      run_once: true
+
+    - name: Initialize target CLI path list
+      set_fact:
+        _cli_targets: []
+
+    - name: Build per-instance CLI paths
+      vars:
+        _base_dir: "{{ item.base_dir | default('/root/dingofs/dingo-client/' ~ item.fsname ~ (dingo_client_version_suffix | default(''))) }}"
+      set_fact:
+        _cli_targets: >-
+          {{ _cli_targets + [{
+               'fsname': item.fsname,
+               'base_dir': _base_dir,
+               'bin_dir': _base_dir ~ '/bin',
+               'cli_path': _base_dir ~ '/bin/dingo'
+             }] }}
+      loop: "{{ _cli_selection.selected }}"
+      loop_control:
+        label: "{{ item.fsname }}"
+
+    - name: Check which client bin directories exist on the host
+      stat:
+        path: "{{ item.bin_dir }}"
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      register: _cli_bin_dirs
+      loop: "{{ _cli_targets }}"
+      loop_control:
+        label: "{{ item.fsname }}"
+
+    - name: Update bin/dingo for installed client instances
+      copy:
+        src: "{{ _cli_src }}"
+        dest: "{{ item.item.cli_path }}"
+        mode: "0755"
+      loop: "{{ _cli_bin_dirs.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.cli_path }}"
+      when: item.stat.isdir | default(false)
+
+    - name: Report skipped uninstalled client instances
+      debug:
+        msg: >-
+          SKIP {{ item.item.fsname }} on {{ inventory_hostname }}:
+          {{ item.item.bin_dir }} does not exist; skipping without creating directories.
+      loop: "{{ _cli_bin_dirs.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.fsname }}"
+      when: not (item.stat.isdir | default(false))

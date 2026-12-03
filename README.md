@@ -67,6 +67,7 @@ ansible-dingofs/
 │   ├── client_04_deploy.yml     # Client: dingo-client FUSE service
 │   ├── client_05_label.yml      # Client: node labels
 │   ├── client_06_dingocli.yml   # Client: ~/.dingo/dingo.yaml + dingo binary
+│   ├── client_06b_update_dingo_cli.yml  # Client: update per-instance <base_dir>/bin/dingo without restart
 │   ├── client_07_upgrade.yml    # Client: upgrade binaries, restart mounts
 │   ├── client_09_repair_stale_mounts.yml  # Client: inspect or recover disconnected Pod bind mounts
 │   ├── client_98_discover.yml   # Client: discover actual mounts without fs config
@@ -988,6 +989,7 @@ Not referenced by any `*_site.yml`; they only run when invoked explicitly.
 | `cache_06_upgrade.yml` | `cache_servers` | Optional binary-only update with `.bak`. Defaults to one host per batch. |
 | `client_05_label.yml` | `client_servers` | Applies node labels. |
 | `client_06_dingocli.yml` | `client_servers:cache_servers:!meta_servers:!admin` | Distributes the staged worker CLI, updates `~/.dingo/bin/dingo` by SHA1 comparison, and writes `~/.dingo/dingo.yaml`. Download is opt-in. Explicit admin targets use the manual server CLI in a cluster-specific binary directory. |
+| `client_06b_update_dingo_cli.yml` | `client_servers` | Zero-downtime update of existing per-instance `<base_dir>/bin/dingo` CLI binaries without touching `dingo-client`, `.restart-required`, or systemd units. Supports `dingo_client_only`, `--limit`, and `--check`; skips uninstalled instances without creating directories. |
 | `client_07_upgrade.yml` | `client_servers` | Optional binary-only update of existing mounts. Normal binary/config updates and new mounts use client_04_deploy.yml. |
 | `client_10_pending_restarts.yml` | `client_servers` | Observe the explicit allowlist or enable/disable its deferred restart timer. Defaults to observation. |
 
