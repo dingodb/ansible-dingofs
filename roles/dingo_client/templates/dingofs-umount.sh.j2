@@ -31,7 +31,12 @@ if ! mountpoint -q "${g_mnt}" 2>/dev/null; then
 fi
 
 echo "Unmounting ${g_mnt}..."
-if ! "${g_dingo}" fs umount "${g_mnt}" --mdsaddr="${g_mdsaddr}"; then
+if "${g_dingo}" fs umount --help 2>&1 | grep -q -- '--mdsaddr'; then
+    _umount_cmd=("${g_dingo}" fs umount "${g_mnt}" --mdsaddr="${g_mdsaddr}")
+else
+    _umount_cmd=("${g_dingo}" fs umount "${g_mnt}")
+fi
+if ! "${_umount_cmd[@]}"; then
     echo "Cannot unmount ${g_mnt} through the dingo CLI." >&2
     exit 1
 fi

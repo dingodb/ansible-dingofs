@@ -73,7 +73,11 @@ else
     echo "Umounting existing mountpoint on $(hostname)..."
     metric_port=$(echo "$mnt_info" | awk -F '[:]' '{print $2}')
     echo "mountpoint ${g_mnt} metric_port is ${metric_port}"
-    ${g_dingo} fs umount "${g_mnt}" --mdsaddr="${g_mdsaddr}"
+    if "${g_dingo}" fs umount --help 2>&1 | grep -q -- '--mdsaddr'; then
+        "${g_dingo}" fs umount "${g_mnt}" --mdsaddr="${g_mdsaddr}"
+    else
+        "${g_dingo}" fs umount "${g_mnt}"
+    fi
     if [ $? -ne 0 ]; then
         echo "umount failed, exit..."
         exit 1
