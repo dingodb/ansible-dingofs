@@ -1,0 +1,60 @@
+---
+# Playbook: deploy DingoFS error-log monitoring
+#   play 1 (workers)    : collector script + services mapping  (NO cron on workers;
+#                         the controller triggers collection through ansible)
+#   play 2 (controller) : report script, env file (webhook key) and hourly cron
+#
+# Usage (always test with -l first):
+#   ansible-playbook -i inventory/hosts-inspect.py playbooks/config_error_monitor.yml \
+#       -l hd02-gpu1-0040 -e error_monitor_wechat_key=<key>
+#   # whole fleet: drop -l
+#   # skip controller part: --skip-tags controller     only controller: --tags controller
+- name: Deploy error collector on workers
+  hosts: "{{ target_hosts | default('all') }}"
+  remote_user: root
+  become: false
+  gather_facts: false
+  roles:
+    - error_monitor
+
+- name: Deploy error report script and cron on controller
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tags: [controller]
+  vars:
+    em_dir: "{{ error_monitor_dir | default('/root/dingofs/script/cron') }}"
+    em_cron_minute: "{{ error_monitor_cron_minute | default('15') }}"
+    em_local_root: "{{ error_monitor_local_root | default('/root/dingofs/monitor') }}"
+    em_ansible_dir: "{{ playbook_dir | dirname }}"
+    em_inventory: "{{ inventory_file | default(em_ansible_dir ~ '/inventory/hosts-inspect.py') }}"
+  tasks:
+    - name: Ensure script directory
+      file: {path: "{{ em_dir }}", state: directory, mode: "0755"}
+
+    - name: Deploy dingo-error-report.sh
+      copy:
+        src: "{{ playbook_dir }}/../roles/error_monitor/files/dingo-error-report.sh"
+        dest: "{{ em_dir }}/dingo-error-report.sh"
+        mode: "0755"
+
+    - name: Write env file (webhook key stays out of the script and out of git)
+      copy:
+        dest: "{{ em_dir }}/dingo-error-report.env"
+        mode: "0600"
+        content: |
+          WECHAT_KEY={{ error_monitor_wechat_key }}
+          ANSIBLE_DIR={{ em_ansible_dir }}
+          INVENTORY={{ em_inventory }}
+          LOCAL_ROOT={{ em_local_root }}
+      when: error_monitor_wechat_key is defined
+      no_log: true
+
+    - name: Hourly report cron (collects from all workers via ansible, then notifies)
+      cron:
+        name: "DingoFS error report"
+        minute: "{{ em_cron_minute }}"
+        user: root
+        job: "/bin/bash {{ em_dir }}/dingo-error-report.sh >> /var/log/dingo-error-report.log 2>&1"
+      when: error_monitor_install_cron | default(false) | bool

@@ -1,0 +1,18 @@
+---
+# Role: error_monitor - deploy the worker-side error log collector
+error_monitor_dir: /root/dingofs/script/cron
+error_monitor_script_path: "{{ error_monitor_dir }}/dingo-error-collect.sh"
+error_monitor_conf_path: "{{ error_monitor_dir }}/dingo-error-services.conf"
+
+# Worker-side output root (one YYYYMMDD sub-directory per day)
+error_monitor_remote_root: /mnt/disk1/dingofs/monitor
+
+# Services to watch. Override per group/host in inventory when needed.
+error_monitor_services:
+  - name: dingo-cache-v5.2.service
+    log_dir: /mnt/disk1/dingofs/logs/dingo-cache-v5.2
+  - name: dingofs-mount-dingospeed-public-v5.2.service
+    log_dir: /mnt/disk1/dingofs/logs/dingospeed-public-v5.2
+
+error_monitor_max_lines: 20
+error_monitor_keep_days: 7

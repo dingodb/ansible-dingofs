@@ -74,7 +74,9 @@ ansible-dingofs/
 │   ├── client_99_status.yml     # Client: health check
 │   │                            # --- cross-cutting / standalone ---
 │   ├── config_podman_rootless.yml  # Rootless podman + systemd linger
-│   └── config_cron_cleanup.yml     # Log cleanup script + daily cron job
+│   ├── config_cron_cleanup.yml     # Log cleanup script + daily cron job
+│   ├── config_error_monitor.yml    # Error-log collector (workers) + report script/cron (controller)
+│   └── error_monitor_collect.yml   # Run collector on workers and pull results (called by report cron)
 └── roles/
     ├── common/                  # User, /etc/hosts, SSH keys, packages
     ├── tune/                    # CPU, ulimits, sysctl, hugepages
@@ -91,7 +93,8 @@ ansible-dingofs/
     ├── dingo_cache/             # Dingo-cache service deployment
     ├── dingo_client/            # Dingo-client FUSE mount service
     ├── dingo_client_upgrade/    # Dingo-client upgrade
-    └── cron_cleanup/            # Log cleanup script + cron job
+    ├── cron_cleanup/            # Log cleanup script + cron job
+    └── error_monitor/           # Worker error-log collector + controller WeChat report script
 ```
 
 Some playbooks are deliberately **not** part of any `*_site.yml` and must be run
@@ -985,6 +988,8 @@ Not referenced by any `*_site.yml`; they only run when invoked explicitly.
 |---|---|---|
 | `config_podman_rootless.yml` | `client_servers` | Standalone entry point for the `podman_rootless` role: enables systemd linger for the service user, writes `storage.conf`, sets `XDG_RUNTIME_DIR`. The meta path does not need it -- `04_dingo_cli.yml` runs the same role for `meta_servers`. |
 | `config_cron_cleanup.yml` | `all` | Deploys `cleanup_and_compression.sh` plus a daily cron job. Defaults to cleaning `dingo_cache_log_dir`; override `cron_cleanup_directories` for other layouts. The script requires at least one directory argument, so an empty list will not work. |
+| `config_error_monitor.yml` | `all` + controller (`localhost`) | Deploys `dingo-error-collect.sh` and the service-to-logdir mapping (`error_monitor_services`) to workers, and `dingo-error-report.sh` + a 0600 env file (`-e error_monitor_wechat_key=...`) on the controller. No cron on workers. All settings live in `inventory/group_vars/all.yml` section 15 (`error_monitor_*`). Cron on the controller is only installed with `error_monitor_install_cron: true`. When limiting with `-l`, include `localhost` (e.g. `-l hd02-gpu1-0040,localhost`) or the controller play is skipped. |
+| `error_monitor_collect.yml` | `all` | Runs the collector on each worker and pulls `<DATE>/` to `/root/dingofs/monitor/<host>/<DATE>/` on the controller. Invoked hourly by `dingo-error-report.sh`, which diffs the results and sends changed services to a WeChat Work group (markdown_v2). Test with `ANSIBLE_LIMIT=<host> dingo-error-report.sh --dry-run`. |
 | `cache_02b_remap.yml` | `cache_servers` | Renumbers cache mounts by disk size (smallest -> `/mnt/disk1`). Check-only unless `-e remap_apply=true`. |
 | `cache_06_upgrade.yml` | `cache_servers` | Optional binary-only update with `.bak`. Defaults to one host per batch. |
 | `client_05_label.yml` | `client_servers` | Applies node labels. |

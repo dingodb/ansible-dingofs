@@ -1,0 +1,24 @@
+---
+- name: Ensure script directory exists
+  file:
+    path: "{{ error_monitor_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Ensure monitor output root exists
+  file:
+    path: "{{ error_monitor_remote_root }}"
+    state: directory
+    mode: "0755"
+
+- name: Deploy dingo-error-collect.sh
+  copy:
+    src: dingo-error-collect.sh
+    dest: "{{ error_monitor_script_path }}"
+    mode: "0755"
+
+- name: Deploy services mapping (service:logdir)
+  template:
+    src: dingo-error-services.conf.j2
+    dest: "{{ error_monitor_conf_path }}"
+    mode: "0644"
