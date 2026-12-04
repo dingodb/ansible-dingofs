@@ -1,0 +1,39 @@
+---
+# Playbook: run collector on workers and pull results to the controller.
+# Called by dingo-error-report.sh (cron). Do not run against all hosts by hand.
+#
+#   ansible-playbook -i inventory/hosts-inspect.py playbooks/error_monitor_collect.yml \
+#       -l hd02-gpu1-0040 -e em_date=20261204 -e em_status_dir=/tmp/em -e em_local_root=/root/dingofs/monitor
+- name: Collect DingoFS error logs and pull to controller
+  hosts: "{{ target_hosts | default('all') }}"
+  remote_user: root
+  become: false
+  gather_facts: false
+  vars:
+    em_date: "{{ lookup('pipe', 'date +%Y%m%d') }}"
+    em_local_root: "{{ error_monitor_local_root | default('/root/dingofs/monitor') }}"
+    em_status_dir: /tmp/dingo-error-status
+    em_remote_root: "{{ error_monitor_remote_root | default('/mnt/disk1/dingofs/monitor') }}"
+    em_script: "{{ error_monitor_script_path | default('/root/dingofs/script/cron/dingo-error-collect.sh') }}"
+  tasks:
+    - name: Run collector on worker
+      command: "{{ em_script }} {{ em_date }}"
+      changed_when: false
+
+    - name: Ensure local destination exists
+      file: {path: "{{ em_local_root }}/{{ inventory_hostname }}/{{ em_date }}", state: directory}
+      delegate_to: localhost
+
+    - name: Pull worker output to controller
+      synchronize:
+        mode: pull
+        src: "{{ em_remote_root }}/{{ em_date }}/"
+        dest: "{{ em_local_root }}/{{ inventory_hostname }}/{{ em_date }}/"
+        delete: true
+        archive: true
+        rsync_opts: ["--exclude=.*"]
+
+    - name: Mark host as collected
+      file: {path: "{{ em_status_dir }}/{{ inventory_hostname }}.ok", state: touch}
+      delegate_to: localhost
+      changed_when: false

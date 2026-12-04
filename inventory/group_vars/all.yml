@@ -428,3 +428,28 @@ cron_cleanup_directories:
 cron_cleanup_delete_days: 3
 cron_cleanup_compress_days: 2
 cron_cleanup_protected_files: []
+
+# ============================================================
+# 15. Error-log monitor (roles/error_monitor)
+# ============================================================
+# Workers: dingo-error-collect.sh gathers today's "E<YYYYMMDD> ..." lines per service.
+# Controller: dingo-error-report.sh (hourly cron) runs playbooks/error_monitor_collect.yml,
+# diffs the results and notifies a WeChat Work group. The webhook key is NOT stored here:
+#   ansible-playbook playbooks/config_error_monitor.yml -e error_monitor_wechat_key=<key>
+
+error_monitor_dir: /root/dingofs/script/cron
+error_monitor_remote_root: /mnt/disk1/dingofs/monitor    # worker output: <root>/<YYYYMMDD>/
+error_monitor_local_root: /root/dingofs/monitor          # controller: <root>/<host>/<YYYYMMDD>/, collect-<YYYYMMDD>.md
+error_monitor_max_lines: 20
+error_monitor_keep_days: 7
+
+# Services to watch: systemd unit name + directory holding its *.ERROR log symlink
+error_monitor_services:
+  - name: dingo-cache-v5.2.service
+    log_dir: /mnt/disk1/dingofs/logs/dingo-cache-v5.2
+  - name: dingofs-mount-dingospeed-public-v5.2.service
+    log_dir: /mnt/disk1/dingofs/logs/dingospeed-public-v5.2
+
+# Controller cron (only installed with error_monitor_install_cron: true / -e on the CLI)
+error_monitor_install_cron: false
+error_monitor_cron_minute: "30"

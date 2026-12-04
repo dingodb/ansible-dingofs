@@ -1,0 +1,5 @@
+# Managed by ansible (role error_monitor) - do not edit by hand
+# service-name:log-directory
+{% for s in error_monitor_services %}
+{{ s.name }}:{{ s.log_dir }}
+{% endfor %}
