@@ -126,7 +126,8 @@ exec env LD_PRELOAD={{ dingo_client_ld_preload }} \
     --cache_rdma_port_num={{ dingo_client_rdma_port_num_effective | default(dingo_client_rdma_port_num | default(1)) }} \
     --buffer_pool_mb={{ dingo_client_buffer_pool_mb | default(1024) }} \
     --rdma_max_inflight_rpcs={{ dingo_client_rdma_max_inflight_rpcs | default(256) }} \
-    --rdma_max_connections={{ dingo_client_rdma_max_connections | default(128) }}{% endif %}
+    --rdma_max_connections={{ dingo_client_rdma_max_connections | default(128) }} \
+    --rdma_idle_timeout_s={{ dingo_client_rdma_idle_timeout_s | default(10) }}{% endif %}
 
 }
 

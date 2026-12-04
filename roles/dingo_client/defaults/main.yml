@@ -106,6 +106,7 @@ dingo_client_mem_profiles:
     buffer_pool_mb: 4
     rdma_max_inflight_rpcs: 128
     rdma_max_connections: 64
+    rdma_idle_timeout_s: 10
   large:
     vfs_read_buffer_total_mb: 4096
     vfs_write_buffer_total_mb: 4096
@@ -113,9 +114,10 @@ dingo_client_mem_profiles:
     fuse_max_threads: 512
     buffer_pool_mb: 1024
     rdma_max_inflight_rpcs: 256
-    rdma_max_connections: 128
+    rdma_max_connections: 256
+    rdma_idle_timeout_s: 10
 
-# --- RDMA (v5.2+: --use_rdma/--cache_rdma_device/--cache_rdma_port_num/--buffer_pool_mb/--rdma_max_inflight_rpcs/--rdma_max_connections) ---
+# --- RDMA (v5.2+: --use_rdma/--cache_rdma_device/--cache_rdma_port_num/--buffer_pool_mb/--rdma_max_inflight_rpcs/--rdma_max_connections/--rdma_idle_timeout_s) ---
 dingo_client_use_rdma: true
 # Empty/auto = discover per host from IB_IP_PREFIX. Set a name only to
 # override discovery on a host whose interface-to-device mapping is unusual.
@@ -124,6 +126,7 @@ dingo_client_rdma_port_num: 1
 dingo_client_buffer_pool_mb: "{{ dingo_client_mem_profiles[dingo_client_tuning_profile_effective | default('small')].buffer_pool_mb }}"
 dingo_client_rdma_max_inflight_rpcs: "{{ dingo_client_mem_profiles[dingo_client_tuning_profile_effective | default('small')].rdma_max_inflight_rpcs }}"
 dingo_client_rdma_max_connections: "{{ dingo_client_mem_profiles[dingo_client_tuning_profile_effective | default('small')].rdma_max_connections }}"
+dingo_client_rdma_idle_timeout_s: "{{ dingo_client_mem_profiles[dingo_client_tuning_profile_effective | default('small')].rdma_idle_timeout_s }}"
 
 # FUSE / VFS tuning
 dingo_client_cache_store: none
