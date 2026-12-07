@@ -801,14 +801,80 @@ def preserve_failure_diagnostics(base_dir, state_dir, old_pid):
     return preserved
 
 
+LEGACY_UMOUNT_GUARD_RE = re.compile(
+    r"# DINGOFS_HOT_UPGRADE_GUARD\n"
+    r'if \[ -f "[^"]+" \]; then\n.*?\nfi\n'
+    r'if \[ -n "\$\{MAINPID:-\}" \] && \[ -r "[^"]+/.stats" \]; then\n.*?\nfi\n',
+    re.DOTALL,
+)
+
+
 def ensure_umount_guard(unit, base_dir, mount_point, runtime_dir=DEFAULT_RUNTIME_DIR):
     unit = normalize_unit(unit)
     umounter = Path(base_dir) / "dingofs-umount.sh"
     lockfile = handover_lock_path(unit, runtime_dir=runtime_dir)
     if umounter.is_file():
         utext = umounter.read_text(encoding="utf-8", errors="replace")
-        if "DINGOFS_HOT_UPGRADE_GUARD" not in utext:
-            guard = f"""# DINGOFS_HOT_UPGRADE_GUARD
+        if "DINGOFS_HOT_UPGRADE_GUARD_V2" in utext:
+            return
+        guard = f"""# DINGOFS_HOT_UPGRADE_GUARD
+# DINGOFS_HOT_UPGRADE_GUARD_V2
+_dingo_proc_dir="${{DINGOFS_PROC_DIR:-/proc}}"
+
+_dingo_systemd_cgroup() {{
+    local _cg_file="${{_dingo_proc_dir}}/${{1}}/cgroup"
+    [ -r "${{_cg_file}}" ] || return 1
+    awk -F: '
+        $1 == "0" && $2 == "" {{ v2 = $3 }}
+        $2 ~ /(^|,)name=systemd(,|$)/ {{ v1 = $3 }}
+        END {{
+            if (v2 != "" && v2 != "/") print v2
+            else if (v1 != "") print v1
+            else if (v2 != "") print v2
+        }}
+    ' "${{_cg_file}}" 2>/dev/null
+}}
+
+_dingo_pid_in_same_unit() {{
+    local _pid="$1"
+    local _main_pid="$2"
+    local _unit_name="$3"
+    local _stats_cg="" _unit_cg="" _cur="" _ppid="" _depth=0
+
+    _stats_cg=$(_dingo_systemd_cgroup "${{_pid}}" || true)
+    if [ -n "${{_stats_cg}}" ] && [ "${{_stats_cg}}" != "/" ]; then
+        case "${{_stats_cg}}" in
+            *"/${{_unit_name}}"|*"/${{_unit_name}}/"*) return 0 ;;
+        esac
+        _unit_cg=$(_dingo_systemd_cgroup "${{_main_pid}}" || true)
+        if [ -z "${{_unit_cg}}" ] || [ "${{_unit_cg}}" = "/" ]; then
+            _unit_cg=$(_dingo_systemd_cgroup "$$" || true)
+        fi
+        if [ -n "${{_unit_cg}}" ] && [ "${{_unit_cg}}" != "/" ] && [ "${{_stats_cg}}" = "${{_unit_cg}}" ]; then
+            return 0
+        fi
+        return 1
+    fi
+
+    _cur="${{_pid}}"
+    while [ "${{_depth}}" -lt 16 ] && [ -n "${{_cur}}" ] && [ "${{_cur}}" -gt 1 ] 2>/dev/null; do
+        _ppid=""
+        if [ -r "${{_dingo_proc_dir}}/${{_cur}}/status" ]; then
+            _ppid=$(awk '/^PPid:/{{print $2; exit}}' "${{_dingo_proc_dir}}/${{_cur}}/status" 2>/dev/null || true)
+        else
+            _ppid=$(ps -o ppid= -p "${{_cur}}" 2>/dev/null | tr -d ' ' || true)
+        fi
+        [ -n "${{_ppid}}" ] || break
+        if [ "${{_ppid}}" = "${{_main_pid}}" ]; then
+            return 0
+        fi
+        [ "${{_ppid}}" = "${{_cur}}" ] && break
+        _cur="${{_ppid}}"
+        _depth=$((_depth + 1))
+    done
+    return 1
+}}
+
 if [ -f "{lockfile}" ]; then
     echo "Hot-upgrade handover active ({lockfile}); skipping ExecStop unmount."
     exit 0
@@ -816,15 +882,23 @@ fi
 if [ -n "${{MAINPID:-}}" ] && [ -r "{mount_point}/.stats" ]; then
     _stats_pid=$(timeout 2 awk -F: '/^pid *:/{{gsub(/ /,"",$2); print $2; exit}}' "{mount_point}/.stats" 2>/dev/null || true)
     if [ -n "${{_stats_pid}}" ] && [ "${{_stats_pid}}" != "${{MAINPID}}" ] && kill -0 "${{_stats_pid}}" 2>/dev/null; then
-        echo "Mount {mount_point} already served by successor PID ${{_stats_pid}}; skipping unmount."
-        exit 0
+        if ! _dingo_pid_in_same_unit "${{_stats_pid}}" "${{MAINPID}}" "{unit}"; then
+            echo "Mount {mount_point} already served by successor PID ${{_stats_pid}}; skipping unmount."
+            exit 0
+        fi
     fi
 fi
+# END DINGOFS_HOT_UPGRADE_GUARD
 """
-            lines = utext.splitlines(keepends=True)
-            insert_at = 1 if (lines and lines[0].startswith("#!")) else 0
-            lines.insert(insert_at, guard)
-            atomic_write_text(umounter, "".join(lines), mode=0o755)
+        if "DINGOFS_HOT_UPGRADE_GUARD" in utext:
+            updated, count = LEGACY_UMOUNT_GUARD_RE.subn(lambda _m: guard, utext, count=1)
+            if count:
+                atomic_write_text(umounter, updated, mode=0o755)
+            return
+        lines = utext.splitlines(keepends=True)
+        insert_at = 1 if (lines and lines[0].startswith("#!")) else 0
+        lines.insert(insert_at, guard)
+        atomic_write_text(umounter, "".join(lines), mode=0o755)
 
 
 def ensure_scripts_and_forking_unit(unit, base_dir, mount_point, fsname, runtime_dir=DEFAULT_RUNTIME_DIR):
