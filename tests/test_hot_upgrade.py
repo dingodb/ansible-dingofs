@@ -606,5 +606,264 @@ class HotUpgradeAnsibleIntegrationTests(unittest.TestCase):
             self.assertEqual(exec_pids, [proc.pid])
 
 
+class UmountGuardSameUnitTests(unittest.TestCase):
+    """Ensure dingofs-umount.sh does not misidentify same-unit child PIDs as successors (#121)."""
+
+    def _render_umount_script(self, root, svc_name="dingofs-mount-alayanew"):
+        mnt = root / "mnt"
+        mnt.mkdir(exist_ok=True)
+        (root / "bin").mkdir(exist_ok=True)
+        calls = root / "dingo-calls.log"
+        dingo = root / "bin/dingo"
+        dingo.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "fs" ] && [ "$2" = "umount" ] && [ "$3" = "--help" ]; then\n'
+            '  echo "Usage: dingo fs umount MOUNTPOINT --mdsaddr=ADDR"\n'
+            "  exit 0\n"
+            "fi\n"
+            f'printf "%s\\n" "$*" >> "{calls}"\n'
+            "exit 0\n"
+        )
+        dingo.chmod(0o755)
+
+        fakebin = root / "fakebin"
+        fakebin.mkdir(exist_ok=True)
+        (fakebin / "mountpoint").write_text("#!/bin/sh\nexit 0\n")
+        (fakebin / "mountpoint").chmod(0o755)
+        (fakebin / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+        (fakebin / "timeout").chmod(0o755)
+
+        umount_sh = root / "dingofs-umount.sh"
+        variables = yaml.safe_load((REPO / "roles/dingo_client/defaults/main.yml").read_text())
+        variables.update(
+            ansible_connection="local",
+            ansible_become=False,
+            ansible_python_interpreter=sys.executable,
+            dingo_client_fsname="alayanew",
+            dingo_client_service_name=svc_name,
+            dingo_client_base_dir=str(root),
+            dingo_client_mount_point=str(mnt),
+            dingo_client_mds_addrs="10.0.0.1:6900",
+        )
+        play = [{
+            "hosts": "localhost",
+            "gather_facts": False,
+            "vars": variables,
+            "tasks": [{
+                "template": {
+                    "src": str(REPO / "roles/dingo_client/templates/dingofs-umount.sh.j2"),
+                    "dest": str(umount_sh),
+                    "mode": "0755",
+                }
+            }],
+        }]
+        play_path = root / "render-umount.yml"
+        play_path.write_text(yaml.safe_dump(play))
+        res = subprocess.run(
+            ["ansible-playbook", "-i", "localhost,", str(play_path)],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, ANSIBLE_CONFIG=str(REPO / "ansible.cfg")),
+            timeout=60,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        subprocess.run(["/bin/bash", "-n", str(umount_sh)], check=True)
+        return umount_sh, mnt, fakebin, calls
+
+    def _write_proc_pid(self, proc_dir, pid, cgroup_text=None, ppid=None):
+        pdir = proc_dir / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        if cgroup_text is not None:
+            (pdir / "cgroup").write_text(cgroup_text)
+        if ppid is not None:
+            (pdir / "status").write_text(f"Name:\tdingo-client\nPPid:\t{ppid}\n")
+
+    def test_rendered_umount_guard_cgroup_and_ppid_cases(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            umount_sh, mnt, fakebin, calls = self._render_umount_script(root)
+            runtime_dir = root / "run"
+            runtime_dir.mkdir()
+
+            # Spawn a live child process so `kill -0 "$_stats_pid"` succeeds reliably on macOS & Linux.
+            sleeper = subprocess.Popen(["/bin/sleep", "30"])
+            self.addCleanup(lambda: (sleeper.terminate(), sleeper.wait(timeout=5)))
+            child_pid = sleeper.pid
+            wrapper_pid = os.getpid()
+            (mnt / ".stats").write_text(f"pid: {child_pid}\n")
+
+            base_env = dict(
+                os.environ,
+                PATH=str(fakebin) + ":" + os.environ["PATH"],
+                MAINPID=str(wrapper_pid),
+                DINGOFS_RUNTIME_DIR=str(runtime_dir),
+            )
+
+            # Case 1: cgroup v2 — child dingo-client in same service cgroup MUST unmount
+            proc1 = root / "proc1"
+            self._write_proc_pid(proc1, wrapper_pid, "0::/system.slice/dingofs-mount-alayanew.service\n")
+            self._write_proc_pid(proc1, child_pid, "0::/system.slice/dingofs-mount-alayanew.service\n")
+            calls.unlink(missing_ok=True)
+            r1 = subprocess.run(
+                ["/bin/bash", str(umount_sh)],
+                env=dict(base_env, DINGOFS_PROC_DIR=str(proc1)),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertNotIn("successor PID", r1.stdout)
+            self.assertIn(f"fs umount {mnt} --mdsaddr=10.0.0.1:6900", calls.read_text())
+
+            # Case 2: hybrid cgroup (0::/ + name=systemd:/system.slice/...) — same unit MUST unmount
+            proc2 = root / "proc2"
+            hybrid_cg = "1:name=systemd:/system.slice/dingofs-mount-alayanew.service\n0::/\n"
+            self._write_proc_pid(proc2, wrapper_pid, hybrid_cg)
+            self._write_proc_pid(proc2, child_pid, hybrid_cg)
+            calls.unlink(missing_ok=True)
+            r2 = subprocess.run(
+                ["/bin/bash", str(umount_sh)],
+                env=dict(base_env, DINGOFS_PROC_DIR=str(proc2)),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn(f"fs umount {mnt} --mdsaddr=10.0.0.1:6900", calls.read_text())
+
+            # Case 3: external handover bridge cgroup — MUST skip unmount
+            proc3 = root / "proc3"
+            self._write_proc_pid(proc3, wrapper_pid, "0::/system.slice/dingofs-mount-alayanew.service\n")
+            self._write_proc_pid(proc3, child_pid, "0::/system.slice/dingofs-handover-alayanew-9999.service\n")
+            calls.unlink(missing_ok=True)
+            r3 = subprocess.run(
+                ["/bin/bash", str(umount_sh)],
+                env=dict(base_env, DINGOFS_PROC_DIR=str(proc3)),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertIn(f"already served by successor PID {child_pid}", r3.stdout)
+            self.assertFalse(calls.exists())
+
+            # Case 4: no cgroup files, grandchild of MAINPID via /proc/<pid>/status PPid — MUST unmount
+            proc4 = root / "proc4"
+            mid_pid = 999991
+            self._write_proc_pid(proc4, child_pid, ppid=mid_pid)
+            self._write_proc_pid(proc4, mid_pid, ppid=wrapper_pid)
+            calls.unlink(missing_ok=True)
+            r4 = subprocess.run(
+                ["/bin/bash", str(umount_sh)],
+                env=dict(base_env, DINGOFS_PROC_DIR=str(proc4)),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+            self.assertIn(f"fs umount {mnt} --mdsaddr=10.0.0.1:6900", calls.read_text())
+
+            # Case 5: no cgroup files, unrelated PID (PPid=1) — MUST skip unmount
+            proc5 = root / "proc5"
+            self._write_proc_pid(proc5, child_pid, ppid=1)
+            calls.unlink(missing_ok=True)
+            r5 = subprocess.run(
+                ["/bin/bash", str(umount_sh)],
+                env=dict(base_env, DINGOFS_PROC_DIR=str(proc5)),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r5.returncode, 0, r5.stdout + r5.stderr)
+            self.assertIn(f"already served by successor PID {child_pid}", r5.stdout)
+            self.assertFalse(calls.exists())
+
+            # Case 6: active handover lockfile — MUST skip unmount even in same cgroup
+            lockfile = runtime_dir / "handover-dingofs-mount-alayanew.lock"
+            lockfile.write_text("{}\n")
+            calls.unlink(missing_ok=True)
+            r6 = subprocess.run(
+                ["/bin/bash", str(umount_sh)],
+                env=dict(base_env, DINGOFS_PROC_DIR=str(proc1)),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r6.returncode, 0, r6.stdout + r6.stderr)
+            self.assertIn("Hot-upgrade handover active", r6.stdout)
+            self.assertFalse(calls.exists())
+
+    def test_ensure_umount_guard_injects_and_upgrades_v1_to_v2(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mnt = root / "mnt"
+            mnt.mkdir()
+            run_dir = root / "run"
+            run_dir.mkdir()
+            calls = root / "umount-called"
+            umounter = root / "dingofs-umount.sh"
+
+            # 1. Inject into legacy script with no guard
+            umounter.write_text(f'#!/usr/bin/env bash\necho unmounted > "{calls}"\n')
+            umounter.chmod(0o755)
+            hotupg.ensure_umount_guard("dingofs-mount-alayanew.service", root, str(mnt), runtime_dir=run_dir)
+            text1 = umounter.read_text()
+            self.assertIn("DINGOFS_HOT_UPGRADE_GUARD_V2", text1)
+            self.assertIn("_dingo_pid_in_same_unit", text1)
+            subprocess.run(["/bin/bash", "-n", str(umounter)], check=True)
+
+            # 2. Upgrade an older V1 guard in-place to V2 and verify idempotency
+            lockfile = hotupg.handover_lock_path("dingofs-mount-alayanew.service", runtime_dir=run_dir)
+            umounter.write_text(
+                "#!/usr/bin/env bash\n"
+                "# DINGOFS_HOT_UPGRADE_GUARD\n"
+                f'if [ -f "{lockfile}" ]; then\n'
+                f'    echo "Hot-upgrade handover active ({lockfile}); skipping ExecStop unmount."\n'
+                "    exit 0\n"
+                "fi\n"
+                f'if [ -n "${{MAINPID:-}}" ] && [ -r "{mnt}/.stats" ]; then\n'
+                f'    _stats_pid=$(timeout 2 awk -F: \'/^pid *:/{{gsub(/ /,"",$2); print $2; exit}}\' "{mnt}/.stats" 2>/dev/null || true)\n'
+                '    if [ -n "${_stats_pid}" ] && [ "${_stats_pid}" != "${MAINPID}" ] && kill -0 "${_stats_pid}" 2>/dev/null; then\n'
+                f'        echo "Mount {mnt} already served by successor PID ${{_stats_pid}}; skipping unmount."\n'
+                "        exit 0\n"
+                "    fi\n"
+                "fi\n"
+                f'echo unmounted > "{calls}"\n'
+            )
+            hotupg.ensure_umount_guard("dingofs-mount-alayanew.service", root, str(mnt), runtime_dir=run_dir)
+            text2 = umounter.read_text()
+            self.assertIn("DINGOFS_HOT_UPGRADE_GUARD_V2", text2)
+            self.assertEqual(text2.count("# DINGOFS_HOT_UPGRADE_GUARD\n"), 1)
+            subprocess.run(["/bin/bash", "-n", str(umounter)], check=True)
+
+            # Idempotent second call
+            hotupg.ensure_umount_guard("dingofs-mount-alayanew.service", root, str(mnt), runtime_dir=run_dir)
+            self.assertEqual(umounter.read_text(), text2)
+
+            # Behavioral check on upgraded script: same-unit child unmounts, external bridge skips
+            fakebin = root / "fakebin"
+            fakebin.mkdir()
+            (fakebin / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+            (fakebin / "timeout").chmod(0o755)
+            sleeper = subprocess.Popen(["/bin/sleep", "30"])
+            self.addCleanup(lambda: (sleeper.terminate(), sleeper.wait(timeout=5)))
+            (mnt / ".stats").write_text(f"pid: {sleeper.pid}\n")
+
+            proc_same = root / "proc_same"
+            self._write_proc_pid(proc_same, os.getpid(), "0::/system.slice/dingofs-mount-alayanew.service\n")
+            self._write_proc_pid(proc_same, sleeper.pid, "0::/system.slice/dingofs-mount-alayanew.service\n")
+            env = dict(os.environ, PATH=str(fakebin) + ":" + os.environ["PATH"], MAINPID=str(os.getpid()))
+            calls.unlink(missing_ok=True)
+            res_same = subprocess.run(
+                ["/bin/bash", str(umounter)],
+                env=dict(env, DINGOFS_PROC_DIR=str(proc_same)),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res_same.returncode, 0, res_same.stdout + res_same.stderr)
+            self.assertTrue(calls.exists())
+
+            proc_ext = root / "proc_ext"
+            self._write_proc_pid(proc_ext, os.getpid(), "0::/system.slice/dingofs-mount-alayanew.service\n")
+            self._write_proc_pid(proc_ext, sleeper.pid, "0::/system.slice/dingofs-handover-alayanew-1234.service\n")
+            calls.unlink(missing_ok=True)
+            res_ext = subprocess.run(
+                ["/bin/bash", str(umounter)],
+                env=dict(env, DINGOFS_PROC_DIR=str(proc_ext)),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res_ext.returncode, 0, res_ext.stdout + res_ext.stderr)
+            self.assertFalse(calls.exists())
+            self.assertIn(f"already served by successor PID {sleeper.pid}", res_ext.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

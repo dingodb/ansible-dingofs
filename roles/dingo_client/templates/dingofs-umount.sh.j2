@@ -11,17 +11,79 @@ g_mdsaddr="{{ dingo_client_mds_addrs }}"
 {% set _svc_name = _raw_svc[:-8] if _raw_svc.endswith('.service') else _raw_svc %}
 
 # DINGOFS_HOT_UPGRADE_GUARD
-if [ -f "/run/dingofs/handover-{{ _svc_name }}.lock" ]; then
-    echo "Hot-upgrade handover active (/run/dingofs/handover-{{ _svc_name }}.lock); skipping ExecStop unmount."
+# DINGOFS_HOT_UPGRADE_GUARD_V2
+_dingo_proc_dir="${DINGOFS_PROC_DIR:-/proc}"
+_dingo_runtime_dir="${DINGOFS_RUNTIME_DIR:-/run/dingofs}"
+
+_dingo_systemd_cgroup() {
+    local _cg_file="${_dingo_proc_dir}/${1}/cgroup"
+    [ -r "${_cg_file}" ] || return 1
+    awk -F: '
+        $1 == "0" && $2 == "" { v2 = $3 }
+        $2 ~ /(^|,)name=systemd(,|$)/ { v1 = $3 }
+        END {
+            if (v2 != "" && v2 != "/") print v2
+            else if (v1 != "") print v1
+            else if (v2 != "") print v2
+        }
+    ' "${_cg_file}" 2>/dev/null
+}
+
+_dingo_pid_in_same_unit() {
+    local _pid="$1"
+    local _main_pid="$2"
+    local _unit_name="$3"
+    local _stats_cg="" _unit_cg="" _cur="" _ppid="" _depth=0
+
+    _stats_cg=$(_dingo_systemd_cgroup "${_pid}" || true)
+    if [ -n "${_stats_cg}" ] && [ "${_stats_cg}" != "/" ]; then
+        case "${_stats_cg}" in
+            *"/${_unit_name}"|*"/${_unit_name}/"*) return 0 ;;
+        esac
+        _unit_cg=$(_dingo_systemd_cgroup "${_main_pid}" || true)
+        if [ -z "${_unit_cg}" ] || [ "${_unit_cg}" = "/" ]; then
+            _unit_cg=$(_dingo_systemd_cgroup "$$" || true)
+        fi
+        if [ -n "${_unit_cg}" ] && [ "${_unit_cg}" != "/" ] && [ "${_stats_cg}" = "${_unit_cg}" ]; then
+            return 0
+        fi
+        return 1
+    fi
+
+    # Fallback when /proc/<pid>/cgroup is unavailable or non-isolated: walk PPid lineage.
+    _cur="${_pid}"
+    while [ "${_depth}" -lt 16 ] && [ -n "${_cur}" ] && [ "${_cur}" -gt 1 ] 2>/dev/null; do
+        _ppid=""
+        if [ -r "${_dingo_proc_dir}/${_cur}/status" ]; then
+            _ppid=$(awk '/^PPid:/{print $2; exit}' "${_dingo_proc_dir}/${_cur}/status" 2>/dev/null || true)
+        else
+            _ppid=$(ps -o ppid= -p "${_cur}" 2>/dev/null | tr -d ' ' || true)
+        fi
+        [ -n "${_ppid}" ] || break
+        if [ "${_ppid}" = "${_main_pid}" ]; then
+            return 0
+        fi
+        [ "${_ppid}" = "${_cur}" ] && break
+        _cur="${_ppid}"
+        _depth=$((_depth + 1))
+    done
+    return 1
+}
+
+if [ -f "${_dingo_runtime_dir}/handover-{{ _svc_name }}.lock" ]; then
+    echo "Hot-upgrade handover active (${_dingo_runtime_dir}/handover-{{ _svc_name }}.lock); skipping ExecStop unmount."
     exit 0
 fi
 if [ -n "${MAINPID:-}" ] && [ -r "${g_mnt}/.stats" ]; then
     _stats_pid=$(timeout 2 awk -F: '/^pid *:/{gsub(/ /,"",$2); print $2; exit}' "${g_mnt}/.stats" 2>/dev/null || true)
     if [ -n "${_stats_pid}" ] && [ "${_stats_pid}" != "${MAINPID}" ] && kill -0 "${_stats_pid}" 2>/dev/null; then
-        echo "Mount ${g_mnt} already served by successor PID ${_stats_pid}; skipping unmount."
-        exit 0
+        if ! _dingo_pid_in_same_unit "${_stats_pid}" "${MAINPID}" "{{ _svc_name }}.service"; then
+            echo "Mount ${g_mnt} already served by successor PID ${_stats_pid}; skipping unmount."
+            exit 0
+        fi
     fi
 fi
+# END DINGOFS_HOT_UPGRADE_GUARD
 
 # Nothing to detach: the service never mounted, or the mount is already gone.
 # Exit 0 so systemd does not report the stop as failed.
