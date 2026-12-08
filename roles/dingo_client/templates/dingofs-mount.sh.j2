@@ -76,7 +76,7 @@ else
     if "${g_dingo}" fs umount --help 2>&1 | grep -q -- '--mdsaddr'; then
         "${g_dingo}" fs umount "${g_mnt}" --mdsaddr="${g_mdsaddr}"
     else
-        "${g_dingo}" fs umount "${g_mnt}"
+        "${g_dingo}" fs umount "${g_mnt}" --mdsaddr="${g_mdsaddr}"
     fi
     if [ $? -ne 0 ]; then
         echo "umount failed, exit..."
