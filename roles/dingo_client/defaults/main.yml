@@ -103,9 +103,9 @@ dingo_client_mem_profiles:
     vfs_write_buffer_total_mb: 256
     vfs_compact_buffer_total_mb: 128
     fuse_max_threads: 64
-    buffer_pool_mb: 4
+    buffer_pool_mb: 128
     rdma_max_inflight_rpcs: 128
-    rdma_max_connections: 64
+    rdma_max_connections: 256
     rdma_idle_timeout_s: 10
   large:
     vfs_read_buffer_total_mb: 4096
