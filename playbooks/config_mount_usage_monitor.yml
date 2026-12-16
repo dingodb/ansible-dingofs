@@ -1,0 +1,64 @@
+---
+# Playbook: deploy the controller-side DingoFS mount-usage report
+#   (report script + env file holding the webhook key + optional cron).
+# Workers need nothing: the checker is pushed by mount_usage_collect.yml on every run.
+#
+# Usage:
+#   ansible-playbook playbooks/config_mount_usage_monitor.yml \
+#       -e mount_usage_wechat_key=<key> -e mount_usage_install_cron=true
+#
+# The webhook key defaults to error_monitor_wechat_key (same group) when not given.
+- name: Deploy mount-usage report script and cron on controller
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    mu_dir: "{{ mount_usage_dir | default('/root/dingofs/script/cron') }}"
+    mu_key: "{{ mount_usage_wechat_key | default(error_monitor_wechat_key | default('')) }}"
+    mu_ansible_dir: "{{ playbook_dir | dirname }}"
+    mu_inventory: "{{ inventory_file | default(mu_ansible_dir ~ '/inventory/hosts-inspect.py') }}"
+  tasks:
+    - name: Require a webhook key
+      assert:
+        that: mu_key | length > 0
+        fail_msg: "pass -e mount_usage_wechat_key=<key> (or error_monitor_wechat_key)"
+
+    - name: Ensure script directory
+      file: {path: "{{ mu_dir }}", state: directory, mode: "0755"}
+
+    - name: Deploy dingo-mount-usage-report.sh
+      copy:
+        src: "{{ playbook_dir }}/../roles/mount_usage_monitor/files/dingo-mount-usage-report.sh"
+        dest: "{{ mu_dir }}/dingo-mount-usage-report.sh"
+        mode: "0755"
+
+    - name: Write env file (webhook key stays out of the script and out of git)
+      copy:
+        dest: "{{ mu_dir }}/dingo-mount-usage-report.env"
+        mode: "0600"
+        content: |
+          WECHAT_KEY={{ mu_key }}
+          ANSIBLE_DIR={{ mu_ansible_dir }}
+          INVENTORY={{ mu_inventory }}
+          LOCAL_ROOT={{ mount_usage_local_root | default('/root/dingofs/mount-usage') }}
+          # which nodes to check: group(s)/host(s)/ansible pattern, e.g. "client_servers:!node-3"
+          MOUNT_USAGE_HOSTS={{ mount_usage_hosts | default('client_servers') | quote }}
+          # always = send every run, problems = only when something is not IDLE
+          NOTIFY_MODE={{ mount_usage_notify_mode | default('always') }}
+          {% if mount_usage_paths is defined %}
+          MOUNT_USAGE_PATHS={{ mount_usage_paths | join(',') | quote }}
+          {% endif %}
+          {% if mount_usage_strict | default(false) | bool %}
+          MOUNT_USAGE_STRICT=1
+          {% endif %}
+      no_log: true
+
+    - name: Periodic mount-usage report cron
+      cron:
+        name: "DingoFS mount usage report"
+        minute: "{{ mount_usage_cron_minute | default('5') }}"
+        hour: "{{ mount_usage_cron_hour | default('*') }}"
+        user: root
+        job: "/bin/bash {{ mu_dir }}/dingo-mount-usage-report.sh >> /var/log/dingo-mount-usage-report.log 2>&1"
+      when: mount_usage_install_cron | default(false) | bool

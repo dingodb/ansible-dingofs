@@ -76,7 +76,9 @@ ansible-dingofs/
 │   ├── config_podman_rootless.yml  # Rootless podman + systemd linger
 │   ├── config_cron_cleanup.yml     # Log cleanup script + daily cron job
 │   ├── config_error_monitor.yml    # Error-log collector (workers) + report script/cron (controller)
-│   └── error_monitor_collect.yml   # Run collector on workers and pull results (called by report cron)
+│   ├── error_monitor_collect.yml   # Run collector on workers and pull results (called by report cron)
+│   ├── config_mount_usage_monitor.yml # Controller: mount-usage report script, env file, optional cron
+│   └── mount_usage_collect.yml     # Run dingofs_mount_usage_check.sh on workers in parallel (called by report cron)
 └── roles/
     ├── common/                  # User, /etc/hosts, SSH keys, packages
     ├── tune/                    # CPU, ulimits, sysctl, hugepages
@@ -94,7 +96,8 @@ ansible-dingofs/
     ├── dingo_client/            # Dingo-client FUSE mount service
     ├── dingo_client_upgrade/    # Dingo-client upgrade
     ├── cron_cleanup/            # Log cleanup script + cron job
-    └── error_monitor/           # Worker error-log collector + controller WeChat report script
+    ├── error_monitor/           # Worker error-log collector + controller WeChat report script
+    └── mount_usage_monitor/     # Controller WeChat report for dingofs_mount_usage_check.sh results
 ```
 
 Some playbooks are deliberately **not** part of any `*_site.yml` and must be run
@@ -990,6 +993,8 @@ Not referenced by any `*_site.yml`; they only run when invoked explicitly.
 | `config_cron_cleanup.yml` | `all` | Deploys `cleanup_and_compression.sh` plus a daily cron job. Defaults to cleaning `dingo_cache_log_dir`; override `cron_cleanup_directories` for other layouts. The script requires at least one directory argument, so an empty list will not work. |
 | `config_error_monitor.yml` | `all` + controller (`localhost`) | Deploys `dingo-error-collect.sh` and the service-to-logdir mapping (`error_monitor_services`) to workers, and `dingo-error-report.sh` + a 0600 env file (`-e error_monitor_wechat_key=...`) on the controller. No cron on workers. All settings live in `inventory/group_vars/all.yml` section 15 (`error_monitor_*`). Cron on the controller is only installed with `error_monitor_install_cron: true`. When limiting with `-l`, include `localhost` (e.g. `-l hd02-gpu1-0040,localhost`) or the controller play is skipped. |
 | `error_monitor_collect.yml` | `all` | Runs the collector on each worker and pulls `<DATE>/` to `/root/dingofs/monitor/<host>/<DATE>/` on the controller. Invoked hourly by `dingo-error-report.sh`, which diffs the results and sends changed services to a WeChat Work group (markdown_v2). Test with `ANSIBLE_LIMIT=<host> dingo-error-report.sh --dry-run`. |
+| `config_mount_usage_monitor.yml` | `localhost` (controller) | Deploys `dingo-mount-usage-report.sh` + a 0600 env file (`-e mount_usage_wechat_key=...`, falls back to `error_monitor_wechat_key`). Cron only with `-e mount_usage_install_cron=true` (`mount_usage_cron_minute/hour`, default every 2h). Settings: `inventory/group_vars/all.yml` section 16 (`mount_usage_*`). |
+| `mount_usage_collect.yml` | `mount_usage_hosts` (default `client_servers`) | Copies `dingofs_mount_usage_check.sh` to the node only if it is missing (`mount_usage_deploy_mode`: `missing`/`always`/`never`) and runs it for every path in `mount_usage_paths` on all selected nodes in parallel; exit codes 0/1/other = IDLE/BUSY/ERROR are collected as data. Invoked by `dingo-mount-usage-report.sh`, which sends the summary (full BUSY/ERROR detail, unreachable nodes) to a WeChat Work group. Choose nodes with `mount_usage_hosts` (any ansible pattern, e.g. `client_servers:!node-3`) or `--hosts`; per-node mounts via group/host vars. Test: `dingo-mount-usage-report.sh --dry-run --hosts <host> --paths /mnt/x`. |
 | `cache_02b_remap.yml` | `cache_servers` | Renumbers cache mounts by disk size (smallest -> `/mnt/disk1`). Check-only unless `-e remap_apply=true`. |
 | `cache_06_upgrade.yml` | `cache_servers` | Optional binary-only update with `.bak`. Defaults to one host per batch. |
 | `client_05_label.yml` | `client_servers` | Applies node labels. |

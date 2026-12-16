@@ -453,3 +453,28 @@ error_monitor_services:
 # Controller cron (only installed with error_monitor_install_cron: true / -e on the CLI)
 error_monitor_install_cron: false
 error_monitor_cron_minute: "30"
+
+# ============================================================
+# 16. Mount-usage monitor (roles/mount_usage_monitor)
+# ============================================================
+# Controller: dingo-mount-usage-report.sh runs playbooks/mount_usage_collect.yml, which executes
+# dingofs_mount_usage_check.sh on all selected nodes in parallel, and sends the result
+# (idle mounts + ERROR/unreachable nodes; BUSY mounts are only kept in the on-disk report) to a WeChat Work group. Install on the controller:
+#   ansible-playbook playbooks/config_mount_usage_monitor.yml \
+#       -e mount_usage_wechat_key=<key> -e mount_usage_install_cron=true
+# Manual run:  /root/dingofs/script/cron/dingo-mount-usage-report.sh --dry-run [--hosts <pattern>]
+
+# Which nodes to check: any ansible pattern (groups, hosts, exclusions), e.g. "client_servers:!node-3"
+mount_usage_hosts: client_servers
+# Mount points to check on every selected node. Override per group/host in group_vars/host_vars.
+mount_usage_paths: []
+mount_usage_strict: false                # --strict: inspect ALL containers, not only cci* namespaces
+mount_usage_script_path: /root/dingofs/script/service/dingofs_mount_usage_check.sh
+mount_usage_deploy_mode: missing         # missing = copy the checker only if absent on the node | always = overwrite | never
+mount_usage_timeout: 120                 # seconds per mount check
+
+# Controller cron (only installed with mount_usage_install_cron: true / -e on the CLI)
+mount_usage_install_cron: false
+mount_usage_cron_minute: "5"
+mount_usage_cron_hour: "*/2"             # every 2 hours; "*" = hourly, "9" = daily at 09:05
+mount_usage_notify_mode: always          # always | problems (only notify when something is not IDLE)
