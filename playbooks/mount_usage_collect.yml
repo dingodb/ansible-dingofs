@@ -1,0 +1,64 @@
+---
+# Playbook: run dingofs_mount_usage_check.sh on workers in parallel and write one
+# JSON result per host into a status directory on the controller.
+# Called by dingo-mount-usage-report.sh (cron). Exit codes of the checker are DATA
+# here (0=IDLE 1=BUSY 2=error), they never fail the play.
+#
+#   ansible-playbook -i inventory/hosts-inspect.py playbooks/mount_usage_collect.yml \
+#       -e target_hosts=client_servers -e mu_status_dir=/tmp/mu \
+#       -e '{"mount_usage_paths": ["/mnt/dingofs"]}'
+#
+# Per-host/per-group mount lists: set `mount_usage_paths` in host_vars/group_vars.
+- name: Check DingoFS mount usage on workers
+  hosts: "{{ target_hosts | default(mount_usage_hosts | default('client_servers')) }}"
+  remote_user: root
+  become: false
+  gather_facts: false
+  vars:
+    mu_status_dir: /tmp/dingo-mount-usage-status
+    mu_paths: "{{ mount_usage_paths | default([]) }}"
+    mu_script: "{{ mount_usage_script_path | default('/root/dingofs/script/service/dingofs_mount_usage_check.sh') }}"
+    # missing = copy only when the script is absent on the node (default); always = overwrite; never = just run it
+    mu_deploy_mode: "{{ mount_usage_deploy_mode | default('missing') }}"
+    mu_strict: "{{ mount_usage_strict | default(false) | bool }}"
+    mu_timeout: "{{ mount_usage_timeout | default(120) }}"
+  tasks:
+    - name: Check whether the checker script already exists on the node
+      stat: {path: "{{ mu_script }}"}
+      register: mu_script_stat
+      when: mu_deploy_mode != 'never'
+
+    - name: Ensure checker script directory
+      file: {path: "{{ mu_script | dirname }}", state: directory, mode: "0755"}
+      when:
+        - mu_deploy_mode != 'never'
+        - mu_deploy_mode == 'always' or not mu_script_stat.stat.exists
+
+    - name: Allocate checker script to the node (missing, or mode=always)
+      copy:
+        src: "{{ playbook_dir }}/../roles/common/files/dingofs_mount_usage_check.sh"
+        dest: "{{ mu_script }}"
+        mode: "0755"
+      when:
+        - mu_deploy_mode != 'never'
+        - mu_deploy_mode == 'always' or not mu_script_stat.stat.exists
+
+    - name: Run checker for every configured mount
+      command: >-
+        timeout {{ mu_timeout }} bash {{ mu_script | quote }} {{ item | quote }}{{ ' --strict' if mu_strict else '' }}
+      loop: "{{ mu_paths }}"
+      register: mu_run
+      failed_when: false
+      changed_when: false
+
+    - name: Write per-host result on the controller
+      copy:
+        dest: "{{ mu_status_dir }}/{{ inventory_hostname }}.json"
+        content: |
+          {% set out = [] %}
+          {% for r in mu_run.results %}
+          {% set _ = out.append({'path': r.item, 'rc': r.rc | default(255), 'output': ((r.stdout | default('')) ~ (r.stderr | default(''))) or (r.msg | default(''))}) %}
+          {% endfor %}
+          {{ {'host': inventory_hostname, 'results': out} | to_json }}
+      delegate_to: localhost
+      changed_when: false
