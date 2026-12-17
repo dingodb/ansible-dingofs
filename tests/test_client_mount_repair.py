@@ -152,6 +152,55 @@ class RepairTests(unittest.TestCase):
         self.assertEqual({(user['pid'], user['kind']) for user in users},
                          {(123, 'cwd'), (123, 'fd'), (123, 'mmap')})
 
+    def test_scan_deduplicates_threads_and_prefilters_unrelated_fds(self):
+        (self.process / 'root').symlink_to('/')
+        (self.process / 'fd').mkdir()
+        (self.process / 'fdinfo').mkdir()
+        (self.process / 'fd/10').symlink_to('socket:[12345]')
+        (self.process / 'fd/11').symlink_to('/root/nas/data/file.mp4')
+        (self.process / 'fd/12').symlink_to('/root/my models/weights.bin')
+        # Only fd 12 targets the mount path; fd 11 on /root/nas must not even need reading.
+        (self.process / 'fdinfo/10').write_text('pos:\t0\nmnt_id:\t20\n')
+        (self.process / 'fdinfo/11').write_text('pos:\t0\nmnt_id:\t20\n')
+        (self.process / 'fdinfo/12').write_text('pos:\t0\nmnt_id:\t20\n')
+        (self.process / 'maps').write_text('1-2 r--p 0000 08:01 42 /usr/lib/libc.so.6\n')
+        shared_dir = self.proc / 'shared-cwd'
+        shared_dir.mkdir()
+        alt_dir = self.proc / 'alt-cwd'
+        alt_dir.mkdir()
+        for tid, target_cwd in (('123', shared_dir), ('124', shared_dir), ('125', alt_dir)):
+            task = self.process / 'task' / tid
+            (task / 'ns').mkdir(parents=True)
+            (task / 'ns/mnt').symlink_to('mnt:[1234]')
+            (task / 'cwd').symlink_to(target_cwd)
+            (task / 'root').symlink_to('/')
+        alt_inode = alt_dir.stat().st_ino
+        self.write_mounts()
+        fd_mount_calls = []
+
+        def fake_fd_mount_id(fd):
+            ino = os.fstat(fd).st_ino
+            fd_mount_calls.append(ino)
+            return 20 if ino == alt_inode else 2
+
+        with patch.object(repair, 'PROC', self.proc), \
+                patch.object(os, 'O_PATH', os.O_RDONLY, create=True), \
+                patch.object(repair, 'fd_mount_id', side_effect=fake_fd_mount_id):
+            users = repair.handle_users(123, 'mnt:[1234]', '0:222', repair.mountinfo(self.process / 'mountinfo'))
+
+        self.assertEqual({(u['pid'], u['kind']) for u in users}, {(123, 'fd'), (123, 'cwd')})
+        # Thread 124 shares cwd/root symlinks with 123, so fd_mount_id is skipped for its duplicates.
+        self.assertEqual(fd_mount_calls.count(shared_dir.stat().st_ino), 1)
+        self.assertEqual(fd_mount_calls.count(alt_inode), 1)
+
+        # Verify _fd_may_be_target path matching and deleted-file handling.
+        fd_deleted = self.process / 'fd/13'
+        fd_deleted.symlink_to('/root/my models/weights.bin (deleted)')
+        self.assertTrue(repair._fd_may_be_target(str(fd_deleted), ('/root/my models',)))
+        self.assertFalse(repair._fd_may_be_target(str(self.process / 'fd/11'), ('/root/my models',)))
+        self.assertFalse(repair._fd_may_be_target(str(self.process / 'fd/10'), ('/root/my models',)))
+        self.assertTrue(repair._fd_may_be_target(str(self.process / 'fd/missing'), ('/root/my models',)))
+
     def test_explicit_apply_is_scoped_and_unresolved_pod_never_mutates(self):
         _, plan = self.inspect()
         args = SimpleNamespace(mount_point=self.host_path, fsname='public',
