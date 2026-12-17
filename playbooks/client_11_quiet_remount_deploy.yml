@@ -1,0 +1,259 @@
+---
+# Playbook: Quiet-remount deploy + immediate container bind-mount repair
+#
+# Designed for nodes whose DingoFS mount is technically "LIVE" in container
+# mount tables (so standard client_04_deploy.yml safely skips them), yet no
+# host or container process holds any open fd/cwd/root/mmap and no business
+# FUSE I/O has occurred within the required quiet window.
+#
+# Safety contract:
+#   1. Dry-run by default (dingo_client_quiet_apply=false): audits every target
+#      host against all four gates and reports ELIGIBLE vs INELIGIBLE without
+#      modifying disk or restarting services.
+#   2. Apply mode (dingo_client_quiet_apply=true) requires explicit --limit and
+#      explicit single-instance dingo_client_only.
+#   3. Serialized 1 host at a time by default (dingo_client_quiet_batch=1).
+#   4. Any host failing any gate (open handles, recent business I/O, writable
+#      mount, non-private/unrepairable layout, untracked private namespace,
+#      excluded pod regex, or cross-unit mismatch) is skipped cleanly without
+#      touching disk.
+#   5. Immediately after dingo_client brings up the new mount on an eligible
+#      host, all pre-verified container mounts are repaired in a single remote
+#      pass via dingofs_repair_stale_mounts.py --apply, then re-scanned and
+#      verified (0 STALE / 0 UNKNOWN / active / current / readable).
+#
+# Note: Do NOT pass -e dingo_client_force_restart=false or
+# -e dingo_client_stage_when_busy=false to this playbook when applying, as CLI
+# extra-vars override role vars and would block the authorized remount.
+- name: Quiet-remount deploy dingo-client and repair container mounts
+  hosts: client_servers
+  remote_user: root
+  become: false
+  gather_facts: false
+  serial: "{{ dingo_client_quiet_batch | default(1) }}"
+  vars:
+    _quiet_apply: "{{ (dingo_client_quiet_apply | default(false) | bool) and not ansible_check_mode }}"
+    _quiet_hours: "{{ dingo_client_quiet_hours | default(24) }}"
+    _quiet_allow_rw: "{{ dingo_client_quiet_allow_rw | default(false) | bool }}"
+    _quiet_allow_short_log: "{{ dingo_client_quiet_allow_short_log | default(false) | bool }}"
+    _quiet_all_namespaces: "{{ dingo_client_quiet_all_namespaces | default(false) | bool }}"
+    _quiet_exclude_pod_regex: "{{ dingo_client_quiet_exclude_pod_regex | default('') }}"
+    _quiet_repair_script: "{{ (dingo_client_mount_check_script | default('/root/dingofs/script/check/dingofs_mount_usage_check.sh')) | dirname }}/dingofs_repair_stale_mounts.py"
+  tasks:
+    - name: Validate and select target dingo-client instance for quiet remount
+      vars:
+        _play_clients: "{{ dingo_clients if (dingo_clients is defined and 'dingo_clients' not in hostvars[inventory_hostname]) else none }}"
+        _default_client: >-
+          {{ {'fsname': dingo_client_fsname, 'mount_point': dingo_client_mount_point}
+             if (dingo_client_fsname is defined and dingo_client_mount_point is defined) else none }}
+        _host_clients: "{{ dingo_clients if dingo_clients is defined else ([_default_client] if _default_client is not none else []) }}"
+        _suffix: "{{ dingo_client_version_suffix | default('') }}"
+      set_fact:
+        _quiet_play_plan: >-
+          {{ ansible_play_hosts_all | dingo_client_validate_play(
+               hostvars, only=dingo_client_only | default(''), include_disabled=false,
+               play_clients=_play_clients, default_client=_default_client, default_version_suffix=_suffix) }}
+        _quiet_selection: >-
+          {{ _host_clients | dingo_client_select(only=dingo_client_only | default(''),
+               version_suffix=_suffix, include_disabled=false) }}
+
+    - name: Require valid single-instance selector and explicit --limit when applying
+      assert:
+        that:
+          - _quiet_play_plan.valid | bool
+          - (dingo_client_only | default('') | string | trim | length) > 0
+          - (_quiet_selection.selected | length) == 1
+          - not (_quiet_apply | bool) or ((ansible_limit | default('') | string | trim | length) > 0)
+        fail_msg: >-
+          {{ _quiet_play_plan.error
+             or 'Pass -e dingo_client_only=<single_instance> matching exactly one enabled client per host, and --limit when dingo_client_quiet_apply=true.' }}
+
+    - name: Resolve target instance metadata
+      vars:
+        _suffix: "{{ dingo_client_version_suffix | default('') }}"
+        _item: "{{ _quiet_selection.selected[0] }}"
+      set_fact:
+        _quiet_target: "{{ _item }}"
+        _quiet_unit: "{{ _item.service_name | default('dingofs-mount-' ~ _item.fsname ~ _suffix) }}"
+        _quiet_base_dir: "{{ _item.base_dir | default('/root/dingofs/dingo-client/' ~ _item.fsname ~ _suffix) }}"
+        _quiet_log_dir: "{{ _item.log_dir | default('') }}"
+
+    - name: Run 4-gate quiet-remount preflight check (read-only)
+      command:
+        argv: >-
+          {{ ['python3', '-', '--json',
+              '--mount-point', _quiet_target.mount_point,
+              '--fsname', _quiet_target.fsname,
+              '--expected-unit', _quiet_unit,
+              '--quiet-hours', (_quiet_hours | string)]
+             + (['--log-dir', _quiet_log_dir] if (_quiet_log_dir | length > 0) else [])
+             + (['--allow-rw'] if (_quiet_allow_rw | bool) else [])
+             + (['--allow-short-log'] if (_quiet_allow_short_log | bool) else [])
+             + (['--all-namespaces'] if (_quiet_all_namespaces | bool) else [])
+             + (['--exclude-pod-regex', _quiet_exclude_pod_regex] if (_quiet_exclude_pod_regex | length > 0) else []) }}
+        stdin: "{{ lookup('file', playbook_dir ~ '/../roles/common/files/dingofs_quiet_remount_check.py', rstrip=false) }}"
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _quiet_check_cmd
+
+    - name: Fail loudly if quiet-remount preflight could not complete
+      assert:
+        that:
+          - (_quiet_check_cmd.rc | int) in [0, 1]
+          - (_quiet_check_cmd.stdout | default('') | trim).startswith('{')
+        fail_msg: >-
+          Quiet-remount preflight failed on {{ inventory_hostname }}
+          (rc={{ _quiet_check_cmd.rc }}):
+          stdout={{ _quiet_check_cmd.stdout | default('') }}
+          stderr={{ _quiet_check_cmd.stderr | default('') }}
+
+    - name: Parse quiet-remount preflight report
+      set_fact:
+        _quiet_report: "{{ _quiet_check_cmd.stdout | from_json }}"
+        _quiet_should_execute: "{{ (_quiet_apply | bool) and ((_quiet_check_cmd.stdout | from_json).eligible | bool) }}"
+
+    - name: Show quiet-remount preflight summary
+      debug:
+        msg: >-
+          {{ inventory_hostname }} {{ _quiet_target.mount_point }}
+          status={{ 'ELIGIBLE' if (_quiet_report.eligible | bool) else 'INELIGIBLE' }}
+          mode={{ _quiet_report.mode }}
+          apply={{ _quiet_apply | bool }}
+          quiet_hours={{ _quiet_report.access_log.quiet_hours | default(_quiet_hours) }}
+          business_ops={{ _quiet_report.access_log.business_ops_in_window | default(-1) }}
+          repair_pods={{ _quiet_report.repair_pods | default([]) }}
+          reasons={{ _quiet_report.reasons | default([]) }}
+
+    - name: Execute quiet-remount deploy and immediate container mount repair
+      when: _quiet_should_execute | bool
+      block:
+        - name: Gather facts required by dingo_client role
+          setup: {}
+
+        - name: Deploy and remount dingo-client via standard role
+          include_role:
+            name: dingo_client
+          vars:
+            dingo_client_mount_check_enabled: true
+            dingo_client_stage_when_busy: true
+            dingo_client_force_restart: true
+
+        - name: Immediately repair all pre-verified container bind mounts in one pass
+          when: (_quiet_report.repair_pods | length) > 0
+          command:
+            argv:
+              - /usr/bin/python3
+              - -c
+              - |-
+                import json, subprocess, sys, time
+                script, mp, fs, all_ns_flag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == 'true'
+                pods = json.loads(sys.argv[5])
+                t0 = time.monotonic()
+                results = []
+                failed = False
+                for pod in pods:
+                    cmd = ['python3', script, '--json', '--mount-point', mp, '--fsname', fs, '--pod', pod, '--apply']
+                    if all_ns_flag:
+                        cmd.append('--all-namespaces')
+                    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    payload = {}
+                    if proc.stdout.strip().startswith('{'):
+                        payload = json.loads(proc.stdout)
+                    err = payload.get('error', '')
+                    if proc.returncode != 0 and 'has no running container' in err:
+                        results.append({'pod': pod, 'status': 'pod_exited', 'rc': proc.returncode, 'error': err})
+                        continue
+                    results.append({'pod': pod, 'rc': proc.returncode, 'changed': payload.get('changed', False),
+                                    'findings': payload.get('findings', []), 'error': err})
+                    if proc.returncode != 0:
+                        failed = True
+                out = {'elapsed_s': round(time.monotonic() - t0, 3), 'failed': failed, 'results': results}
+                print(json.dumps(out))
+                sys.exit(1 if failed else 0)
+              - "{{ _quiet_repair_script }}"
+              - "{{ _quiet_target.mount_point }}"
+              - "{{ _quiet_target.fsname }}"
+              - "{{ 'true' if (_quiet_all_namespaces | bool) else 'false' }}"
+              - "{{ _quiet_report.repair_pods | to_json }}"
+          register: _quiet_repair_exec
+          failed_when: false
+
+        - name: Parse immediate container mount repair outcome
+          when: (_quiet_report.repair_pods | length) > 0
+          set_fact:
+            _quiet_repair_outcome: "{{ (_quiet_repair_exec.stdout | default('{}', true) | trim | from_json) if (_quiet_repair_exec.stdout | default('') | trim).startswith('{') else {'raw_stdout': _quiet_repair_exec.stdout | default(''), 'raw_stderr': _quiet_repair_exec.stderr | default('')} }}"
+
+        - name: Show immediate container mount repair outcome
+          when: (_quiet_report.repair_pods | length) > 0
+          debug:
+            msg: "{{ _quiet_repair_outcome }}"
+
+        - name: Require all surviving container mounts repaired cleanly
+          when: (_quiet_report.repair_pods | length) > 0
+          assert:
+            that:
+              - (_quiet_repair_exec.rc | int) == 0
+            fail_msg: >-
+              Container mount repair failed on {{ inventory_hostname }}:
+              {{ _quiet_repair_outcome | to_json }}
+
+        - name: Run post-repair full container mount scan (read-only)
+          command:
+            argv: >-
+              {{ ['python3', _quiet_repair_script, '--json',
+                  '--mount-point', _quiet_target.mount_point,
+                  '--fsname', _quiet_target.fsname]
+                 + (['--all-namespaces'] if (_quiet_all_namespaces | bool) else []) }}
+          changed_when: false
+          register: _quiet_post_scan
+
+        - name: Parse post-repair container mount scan
+          set_fact:
+            _quiet_post_report: "{{ _quiet_post_scan.stdout | from_json }}"
+
+        - name: Verify zero STALE or UNKNOWN container mounts remain
+          assert:
+            that:
+              - (_quiet_post_report.findings | selectattr('state', 'ne', 'LIVE') | list | length) == 0
+              - (_quiet_post_report.findings | selectattr('result', 'ne', 'current') | list | length) == 0
+            fail_msg: >-
+              Post-repair verification found non-LIVE container mounts on {{ inventory_hostname }}:
+              {{ _quiet_post_report | to_json }}
+
+        - name: Verify client service runtime state and current binary/config
+          dingofs_client_runtime:
+            unit: "{{ _quiet_unit }}"
+            base_dir: "{{ _quiet_base_dir }}"
+            mount_point: "{{ _quiet_target.mount_point }}"
+            fsname: "{{ _quiet_target.fsname }}"
+            reconcile: false
+            report_version: true
+          register: _quiet_runtime_status
+
+        - name: Assert client service is active, mounted, current, and clean
+          assert:
+            that:
+              - _quiet_runtime_status.active_state == 'active'
+              - _quiet_runtime_status.mount_state == 'mounted'
+              - _quiet_runtime_status.binary_match == 'current'
+              - _quiet_runtime_status.config_match == 'current'
+              - _quiet_runtime_status.restart_marker == 'absent'
+            fail_msg: >-
+              Post-deploy client runtime verification failed on {{ inventory_hostname }}:
+              {{ _quiet_runtime_status | to_json }}
+
+        - name: Verify host FUSE directory read succeeds
+          command:
+            argv: ['ls', '-A', '{{ _quiet_target.mount_point }}']
+          changed_when: false
+
+        - name: Show quiet-remount completion summary
+          debug:
+            msg: >-
+              OK {{ inventory_hostname }} {{ _quiet_target.mount_point }}
+              pid={{ _quiet_runtime_status.pid }}
+              version={{ _quiet_runtime_status.running_version }}
+              host_device={{ _quiet_post_report.host_device }}
+              live_containers={{ _quiet_post_report.findings | length }}
+              repair_elapsed_s={{ _quiet_repair_outcome.elapsed_s | default(0) }}
