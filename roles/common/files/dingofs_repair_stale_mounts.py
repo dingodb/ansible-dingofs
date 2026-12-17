@@ -270,9 +270,51 @@ def fd_mount_id(fd, fdinfo_dir=None):
         return read_mount_id(stream.read())
 
 
+NON_FS_FD_PREFIXES = ('socket:[', 'pipe:[', 'anon_inode:[', '/dev/', '/proc/', '/sys/')
+
+
+def _readlink_or_none(path):
+    try:
+        return os.readlink(path)
+    except OSError:
+        return None
+
+
+def _fd_may_be_target(fd_link_path, target_paths=None):
+    target = _readlink_or_none(fd_link_path)
+    if target is None:
+        return True
+    if target.startswith(NON_FS_FD_PREFIXES):
+        return False
+    if target_paths is not None:
+        for base in target_paths:
+            if base == '/' or target == base or target.startswith(base + '/') or target.startswith(base + ' '):
+                return True
+        return False
+    return True
+
+
+def _scan_fdinfo_dir(fd_dir, fdinfo_dir, ids, pid, tid, target_paths=None):
+    fd_dir_str = str(fd_dir)
+    with os.scandir(fdinfo_dir) as entries:
+        for entry in entries:
+            if not _fd_may_be_target(os.path.join(fd_dir_str, entry.name), target_paths=target_paths):
+                continue
+            try:
+                with open(entry.path, 'r') as stream:
+                    if read_mount_id(stream.read()) in ids:
+                        return {'pid': pid, 'tid': tid, 'kind': 'fd'}
+            except FileNotFoundError:
+                continue  # Descriptor was closed.
+    return None
+
+
 def handle_users(pid, namespace, device, mounts):
     ids = {mount.id for mount in mounts if mount.device == device}
+    dev_paths = tuple(mount.path for mount in mounts if mount.device == device)
     dev_numbers = tuple(int(value) for value in device.split(':'))
+    dev_hex_padded = ' {:02x}:{:02x} '.format(dev_numbers[0], dev_numbers[1])
+    dev_hex_short = ' {:x}:{:x} '.format(dev_numbers[0], dev_numbers[1])
     blockers = []
     for process in PROC.iterdir():
         if not process.name.isdigit():
@@ -282,34 +324,55 @@ def handle_users(pid, namespace, device, mounts):
                 continue
         except FileNotFoundError:
             continue
-        # Verify task-level cwd and descriptors as threads can unshare them.
+        # Verify task-level cwd/root (threads may unshare CLONE_FS) and scan the
+        # shared process descriptor table once per process (POSIX threads share CLONE_FILES).
+        proc_pid = int(process.name)
         try:
-            for task in (process / 'task').iterdir():
-                try:
-                    if os.readlink(task / 'ns/mnt') != namespace:
-                        continue
-                    for name in ('cwd', 'root'):
-                        fd = os.open(task / name, os.O_PATH | os.O_CLOEXEC)
-                        try:
-                            if fd_mount_id(fd) in ids:
-                                blockers.append({'pid': int(process.name), 'tid': int(task.name), 'kind': name})
-                        finally:
-                            os.close(fd)
-                    for info in (task / 'fdinfo').iterdir():
-                        try:
-                            if read_mount_id(info.read_text()) in ids:
-                                blockers.append({'pid': int(process.name), 'tid': int(task.name), 'kind': 'fd'})
-                                break
-                        except FileNotFoundError:
-                            continue  # Descriptor was closed.
-                except FileNotFoundError:
-                    if (task / 'ns/mnt').is_symlink():
-                        raise
-            for line in (process / 'maps').read_text().splitlines():
-                device_field = line.split()[3]
-                if tuple(int(value, 16) for value in device_field.split(':')) == dev_numbers:
-                    blockers.append({'pid': int(process.name), 'kind': 'mmap'})
-                    break
+            proc_root = _readlink_or_none(process / 'root')
+            fd_target_paths = dev_paths if (proc_root == '/' and dev_paths) else None
+            fd_scanned = False
+            if (process / 'fdinfo').is_dir():
+                hit = _scan_fdinfo_dir(process / 'fd', process / 'fdinfo', ids, proc_pid, proc_pid,
+                                       target_paths=fd_target_paths)
+                if hit:
+                    blockers.append(hit)
+                fd_scanned = True
+            safe_links = {'cwd': set(), 'root': set()}
+            with os.scandir(process / 'task') as tasks:
+                for task_entry in tasks:
+                    task = Path(task_entry.path)
+                    try:
+                        if os.readlink(task / 'ns/mnt') != namespace:
+                            continue
+                        tid = int(task_entry.name)
+                        for name in ('cwd', 'root'):
+                            tlink = _readlink_or_none(task / name)
+                            if tlink is not None and tlink in safe_links[name]:
+                                continue
+                            fd = os.open(task / name, os.O_PATH | os.O_CLOEXEC)
+                            try:
+                                if fd_mount_id(fd) in ids:
+                                    blockers.append({'pid': proc_pid, 'tid': tid, 'kind': name})
+                                elif tlink is not None:
+                                    safe_links[name].add(tlink)
+                            finally:
+                                os.close(fd)
+                        if not fd_scanned:
+                            hit = _scan_fdinfo_dir(task / 'fd', task / 'fdinfo', ids, proc_pid, tid,
+                                                   target_paths=fd_target_paths)
+                            if hit:
+                                blockers.append(hit)
+                            fd_scanned = True
+                    except FileNotFoundError:
+                        if (task / 'ns/mnt').is_symlink():
+                            raise
+            raw_maps = (process / 'maps').read_text()
+            if dev_hex_padded in raw_maps or dev_hex_short in raw_maps:
+                for line in raw_maps.splitlines():
+                    device_field = line.split()[3]
+                    if tuple(int(value, 16) for value in device_field.split(':')) == dev_numbers:
+                        blockers.append({'pid': proc_pid, 'kind': 'mmap'})
+                        break
         except FileNotFoundError:
             if (process / 'ns/mnt').is_symlink():
                 raise
