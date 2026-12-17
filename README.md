@@ -70,6 +70,7 @@ ansible-dingofs/
 │   ├── client_06b_update_dingo_cli.yml  # Client: update per-instance <base_dir>/bin/dingo without restart
 │   ├── client_07_upgrade.yml    # Client: upgrade binaries, restart mounts
 │   ├── client_09_repair_stale_mounts.yml  # Client: inspect or recover disconnected Pod bind mounts
+│   ├── client_11_quiet_remount_deploy.yml # Client: 4-gate quiet-remount deploy + immediate Pod bind-mount repair
 │   ├── client_98_discover.yml   # Client: discover actual mounts without fs config
 │   ├── client_99_status.yml     # Client: health check
 │   │                            # --- cross-cutting / standalone ---
@@ -690,6 +691,46 @@ usage checker. For a direct check, run it on the node with
 `--mount-point /mnt/public-fs --fsname dingospeed-public`, optionally `--json`.
 Use `--apply --pod NAMESPACE/NAME` for the approved repair. This entry point
 recovers disconnected Pod paths. FUSE fd handover is tracked in #96.
+
+### Quiet-remount deploy with immediate container mount repair
+
+`client_11_quiet_remount_deploy.yml` targets nodes whose DingoFS mount is still
+bound into long-running Pods (`LIVE`), yet no host or container process holds
+open handles (`cwd`/`root`/`fd`/`mmap`) and no business FUSE I/O has occurred
+within a configurable quiet window (default `24` hours).
+
+By default it runs in read-only dry-run mode (`dingo_client_quiet_apply=false`)
+and evaluates four gates via `roles/common/files/dingofs_quiet_remount_check.py`:
+1. Expected systemd unit is `active` and the host mount is readable (blocks cross-unit migrations).
+2. Zero open handles in the host mount namespace and all container mount namespaces.
+3. Every container bind mount is `ro` (unless `dingo_client_quiet_allow_rw=true`) with `private` propagation and repairable layout, zero untracked private mount namespaces hold the FUSE device, and no Pod matches `dingo_client_quiet_exclude_pod_regex`.
+4. Zero business FUSE operations in `access*.log` within `dingo_client_quiet_hours` (ignoring harmless root/statfs/lifecycle probes) with full log coverage.
+
+```bash
+# 1. Dry-run audit (read-only)
+ansible-playbook -i "$SITE/hosts.py" -f 25 \
+  -e dingo_client_only=dingospeed-public \
+  -e dingo_client_quiet_batch=100% \
+  -e dingo_client_quiet_hours=24 \
+  -e dingo_client_quiet_all_namespaces=true \
+  -e dingo_client_quiet_exclude_pod_regex='^[^/]+/train-' \
+  playbooks/client_11_quiet_remount_deploy.yml --limit "$CANDIDATES"
+
+# 2. Scoped apply (requires explicit --limit and single-instance dingo_client_only)
+ansible-playbook -i "$SITE/hosts.py" -f 5 \
+  -e dingo_client_only=dingospeed-public \
+  -e dingo_client_quiet_apply=true \
+  -e dingo_client_quiet_batch=1 \
+  -e dingo_client_quiet_hours=24 \
+  -e dingo_client_quiet_all_namespaces=true \
+  -e dingo_client_quiet_exclude_pod_regex='^[^/]+/train-' \
+  playbooks/client_11_quiet_remount_deploy.yml --limit "$TARGET"
+```
+
+When applying on an eligible host, the playbook deploys and remounts via
+`dingo_client`, immediately repairs all pre-verified container mounts in one
+pass via `dingofs_repair_stale_mounts.py --apply`, re-scans to assert zero
+`STALE`/`UNKNOWN` mounts, and verifies runtime service state and directory read.
 
 ### Client restart and skip reports
 
