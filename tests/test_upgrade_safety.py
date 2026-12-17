@@ -306,14 +306,14 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(res_mount_optin.returncode, 0, res_mount_optin.stdout + res_mount_optin.stderr)
             self.assertNotIn('--ignore-stale-mounts', output.read_text())
 
-    def test_mount_and_umount_scripts_adapt_mdsaddr_to_dingo_cli(self):
+    def test_mount_and_umount_scripts_always_pass_mdsaddr_to_dingo_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fake = root / 'fakebin'
             fake.mkdir()
             calls = root / 'dingo_calls'
             dingo = fake / 'dingo'
-            # Mode 1: new dingo supporting --mdsaddr in fs umount --help.
+            # Mode 1: dingo CLI accepting --mdsaddr on fs umount.
             dingo.write_text(
                 '#!/bin/sh\n'
                 f'printf "%s\\n" "$*" >> "{calls}"\n'
@@ -389,10 +389,10 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(subprocess.run(['/bin/bash', str(mount_sh)], env=run_env, capture_output=True).returncode, 0)
             self.assertEqual(subprocess.run(['/bin/bash', str(umount_sh)], env=run_env, capture_output=True).returncode, 0)
             recorded = calls.read_text().splitlines()
-            self.assertIn(f'fs umount {root} --mdsaddr=10.0.0.1:6900', recorded)
             self.assertEqual(recorded.count(f'fs umount {root} --mdsaddr=10.0.0.1:6900'), 2)
 
-            # Mode 2: legacy dingo that rejects --mdsaddr on fs umount.
+            # Mode 2: dingo whose --help omits --mdsaddr still receives --mdsaddr
+            # rather than falling back to an unqualified umount against a default MDS.
             calls.unlink()
             (root / 'bin/dingo').write_text(
                 '#!/bin/sh\n'
@@ -405,17 +405,14 @@ class StartupTests(unittest.TestCase):
                 '  echo "Usage: dingo fs umount MOUNTPOINT"\n'
                 '  exit 0\n'
                 'fi\n'
-                'for a in "$@"; do\n'
-                '  case "$a" in --mdsaddr*) exit 1;; esac\n'
-                'done\n'
                 'exit 0\n'
             )
             (root / 'bin/dingo').chmod(0o755)
             self.assertEqual(subprocess.run(['/bin/bash', str(mount_sh)], env=run_env, capture_output=True).returncode, 0)
             self.assertEqual(subprocess.run(['/bin/bash', str(umount_sh)], env=run_env, capture_output=True).returncode, 0)
-            recorded_legacy = calls.read_text().splitlines()
-            self.assertEqual(recorded_legacy.count(f'fs umount {root}'), 2)
-            self.assertFalse(any(line.startswith('fs umount ') and '--mdsaddr=' in line for line in recorded_legacy))
+            recorded_no_help = calls.read_text().splitlines()
+            self.assertEqual(recorded_no_help.count(f'fs umount {root} --mdsaddr=10.0.0.1:6900'), 2)
+            self.assertFalse(any(line == f'fs umount {root}' for line in recorded_no_help))
 
 
 if __name__ == '__main__':
