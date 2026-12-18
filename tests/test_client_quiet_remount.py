@@ -77,7 +77,47 @@ class TestQuietRemountCheck(unittest.TestCase):
             rep2 = m.inspect_access_logs(log_dir, quiet_hours=24, now=now)
             self.assertEqual(rep2['reason'], 'recent_business_io')
             self.assertEqual(rep2['business_ops_in_window'], 1)
+            self.assertTrue(rep2['stopped_early'])
+            self.assertEqual(rep2['files_scanned'], 1)
             self.assertIn('open (123456)', rep2['last_business_op'])
+
+    def test_access_log_stops_early_on_newest_business_op(self):
+        m = self.mod
+        now = datetime.datetime(2026, 12, 18, 10, 0, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            old_log = log_dir / 'access_100_2026-12-17.log'
+            new_log = log_dir / 'access_100_2026-12-18.log'
+            # Pad old_log with pre-window noise plus an older business op, and put
+            # two business ops in new_log to confirm reverse early-exit returns
+            # the latest op without ever opening old_log.
+            old_log.write_text(
+                '[2026-12-17 08:00:00.000] [fuse_access] [info] [10:0:0] statfs (1): OK\n'
+                '[2026-12-17 20:00:00.000] [fuse_access] [info] [10:0:0] open (111111): OK\n'
+            )
+            new_log.write_text(
+                '[2026-12-18 01:00:00.000] [fuse_access] [info] [10:0:0] open (222222): OK\n'
+                '[2026-12-18 09:30:00.000] [fuse_access] [info] [10:0:0] read (333333, 0, 4096): OK\n'
+                '[2026-12-18 09:59:00.000] [fuse_access] [info] [10:0:0] statfs (1): OK\n'
+            )
+            os.utime(old_log, (datetime.datetime(2026, 12, 17, 23, 59, 0).timestamp(),) * 2)
+            os.utime(new_log, (now.timestamp(),) * 2)
+
+            rep = m.inspect_access_logs(log_dir, quiet_hours=24, now=now)
+            self.assertEqual(rep['reason'], 'recent_business_io')
+            self.assertTrue(rep['stopped_early'])
+            self.assertEqual(rep['files_scanned'], 1)
+            self.assertIn('read (333333', rep['last_business_op'])
+
+            # Removing business ops from new_log makes reverse scan check old_log and stop
+            # immediately on open (111111) without scanning before it.
+            new_log.write_text('[2026-12-18 09:59:00.000] [fuse_access] [info] [10:0:0] statfs (1): OK\n')
+            os.utime(new_log, (now.timestamp(),) * 2)
+            rep_old = m.inspect_access_logs(log_dir, quiet_hours=24, now=now)
+            self.assertEqual(rep_old['reason'], 'recent_business_io')
+            self.assertTrue(rep_old['stopped_early'])
+            self.assertEqual(rep_old['files_scanned'], 2)
+            self.assertIn('open (111111)', rep_old['last_business_op'])
 
     def test_access_log_insufficient_coverage_blocks_unless_opted_in(self):
         m = self.mod

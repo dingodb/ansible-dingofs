@@ -174,6 +174,25 @@ def _first_timestamp_in_file(path, max_lines=200):
     return None
 
 
+def _iter_lines_reverse(file_path, chunk_size=65536):
+    """Yield decoded lines from a file in reverse order using bounded chunks."""
+    with file_path.open('rb') as stream:
+        stream.seek(0, os.SEEK_END)
+        pos = stream.tell()
+        remainder = b''
+        while pos > 0:
+            read_size = min(chunk_size, pos)
+            pos -= read_size
+            stream.seek(pos)
+            data = stream.read(read_size) + remainder
+            parts = data.split(b'\n')
+            remainder = parts[0]
+            for raw in reversed(parts[1:]):
+                yield raw.decode('utf-8', errors='replace')
+        if remainder:
+            yield remainder.decode('utf-8', errors='replace')
+
+
 def inspect_access_logs(log_dir, quiet_hours, now=None, allow_short_log=False):
     """Scan DingoFS access*.log files for business FUSE operations in the quiet window."""
     if quiet_hours <= 0:
@@ -185,6 +204,7 @@ def inspect_access_logs(log_dir, quiet_hours, now=None, allow_short_log=False):
             'business_ops_in_window': 0,
             'last_business_op': None,
             'files_scanned': 0,
+            'stopped_early': False,
             'reason': None,
         }
 
@@ -202,6 +222,7 @@ def inspect_access_logs(log_dir, quiet_hours, now=None, allow_short_log=False):
         'business_ops_in_window': 0,
         'last_business_op': None,
         'files_scanned': 0,
+        'stopped_early': False,
         'reason': None,
     }
 
@@ -242,29 +263,36 @@ def inspect_access_logs(log_dir, quiet_hours, now=None, allow_short_log=False):
     if oldest_ts is not None:
         result['oldest_log_timestamp'] = oldest_ts
 
-    # Scan only log files modified at or after cutoff (with a 60s clock slack).
+    # Scan only log files modified at or after cutoff (with a 60s clock slack),
+    # newest-first and line-by-line in reverse so we stop immediately on the
+    # most recent business FUSE op or once crossing the cutoff timestamp.
     recent_files = [entry for mtime, entry in log_files if mtime >= cutoff_epoch - 60]
     business_ops = 0
     last_op = None
-    for file_path in recent_files:
+    stopped_early = False
+    for file_path in reversed(recent_files):
         result['files_scanned'] += 1
-        with file_path.open('r', errors='replace') as stream:
-            for line in stream:
-                if '[fuse_access]' not in line:
-                    continue
-                match = ACCESS_LINE_RE.match(line)
-                if not match:
-                    continue
-                ts_str, op, target = match.group(1), match.group(2), match.group(3)
-                if ts_str < cutoff_str:
-                    continue
-                if is_harmless_probe(op, target):
-                    continue
-                business_ops += 1
-                last_op = line.strip()[:200]
+        for line in _iter_lines_reverse(file_path):
+            if '[fuse_access]' not in line:
+                continue
+            match = ACCESS_LINE_RE.match(line)
+            if not match:
+                continue
+            ts_str, op, target = match.group(1), match.group(2), match.group(3)
+            if ts_str < cutoff_str:
+                break
+            if is_harmless_probe(op, target):
+                continue
+            business_ops = 1
+            last_op = line.strip()[:200]
+            stopped_early = True
+            break
+        if stopped_early:
+            break
 
     result['business_ops_in_window'] = business_ops
     result['last_business_op'] = last_op
+    result['stopped_early'] = stopped_early
 
     if business_ops > 0:
         result['reason'] = 'recent_business_io'
