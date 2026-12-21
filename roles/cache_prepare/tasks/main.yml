@@ -100,9 +100,8 @@
     - ansible_os_family == "Debian"
     - "'gcc' not in ansible_facts.packages"
 
-# --- Create core dump directory ---
-- name: Create core dump directory
-  file:
-    path: /mnt/disk1/corefiles
-    state: directory
-    mode: "0777"
+# NOTE: the core dump directory is intentionally NOT created here. This role
+# runs before the LVM phase (cache_02_lvm.yml); creating /mnt/disk1/corefiles
+# now would land on the root filesystem and make /mnt/disk1 non-empty, so the
+# LVM script would refuse to mount over it. The tune role creates the
+# directory (from tune_core_pattern) after LVM has mounted the disks.

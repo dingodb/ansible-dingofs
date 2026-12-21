@@ -39,6 +39,24 @@
       Found {{ lvm_vgs.stdout_lines | select('search', lvm_vg_prefix) | list | length }}
       existing {{ lvm_vg_prefix }} volume groups
 
+# --- Remove empty stale core dump dirs left on the root filesystem ---
+# An earlier prepare phase created {{ lvm_mount_prefix }}N/corefiles before the disks
+# were mounted, which makes the mount target "nonempty" and aborts the setup
+# script. rmdir only removes EMPTY directories, and only when the target is not
+# a mountpoint, so real data is never touched (a non-empty dir still fails
+# loudly in the script's own guard).
+- name: Remove empty stale corefiles dirs under unmounted {{ lvm_mount_prefix }}N targets
+  shell: |
+    for d in {{ lvm_mount_prefix }}[0-9]*; do
+      [ -d "$d" ] || continue
+      mountpoint -q "$d" && continue
+      if [ -d "$d/corefiles" ] && rmdir "$d/corefiles" 2>/dev/null; then
+        echo "removed $d/corefiles"
+      fi
+    done
+  register: lvm_stale_corefiles
+  changed_when: "'removed ' in lvm_stale_corefiles.stdout"
+
 # --- Deploy and run LVM setup script ---
 - name: Deploy LVM setup script
   template:
