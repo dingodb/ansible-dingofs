@@ -1,6 +1,10 @@
 [Unit]
 Description=Dingo Cache System Service
-After=network.target
+# Order after local-fs.target and blk-availability.service so systemd reverses
+# the order on shutdown and stops dingo-cache before blkdeactivate unmounts LVM
+# cache disks. After= is ordering-only; hosts without blk-availability.service
+# ignore it cleanly.
+After=network.target local-fs.target blk-availability.service
 Wants=network-online.target
 
 [Service]
