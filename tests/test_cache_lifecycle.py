@@ -244,5 +244,81 @@ m.exit_json(changed=False)
         self.assertEqual(self.restarts(), ['restart'])
 
 
+class CacheServiceUnitTests(unittest.TestCase):
+    TEMPLATE = REPO / 'roles/dingo_cache/templates/dingo-cache.service.j2'
+
+    @staticmethod
+    def parse_section(text, section):
+        values = {}
+        current = None
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(('#', ';')):
+                continue
+            if line.startswith('[') and line.endswith(']'):
+                current = line[1:-1]
+                continue
+            if current == section and '=' in line:
+                key, value = line.split('=', 1)
+                values.setdefault(key.strip(), []).append(value.strip())
+        return values
+
+    def assert_shutdown_ordering(self, unit_text):
+        unit = self.parse_section(unit_text, 'Unit')
+        after_tokens = [tok for val in unit.get('After', []) for tok in val.split()]
+        self.assertIn('network.target', after_tokens)
+        self.assertIn('local-fs.target', after_tokens)
+        self.assertIn('blk-availability.service', after_tokens)
+        for hard_key in ('Requires', 'BindsTo', 'PartOf', 'Wants'):
+            tokens = [tok for val in unit.get(hard_key, []) for tok in val.split()]
+            self.assertNotIn('blk-availability.service', tokens)
+        self.assertNotIn('RequiresMountsFor', unit)
+
+    def test_template_orders_after_local_fs_and_blk_availability(self):
+        self.assert_shutdown_ordering(self.TEMPLATE.read_text())
+
+    @unittest.skipUnless(shutil.which('ansible-playbook'), 'requires Ansible')
+    def test_rendered_unit_preserves_shutdown_ordering_with_and_without_rdma(self):
+        with tempfile.TemporaryDirectory(prefix='cache-unit-render-') as tmp:
+            root = Path(tmp)
+            for use_rdma in (True, False):
+                with self.subTest(dingo_cache_use_rdma=use_rdma):
+                    rendered = root / f'dingo-cache-rdma-{use_rdma}.service'
+                    play = root / f'render-{use_rdma}.yml'
+                    play.write_text(yaml.safe_dump([{
+                        'hosts': 'localhost',
+                        'gather_facts': False,
+                        'become': False,
+                        'vars': {
+                            'ansible_connection': 'local',
+                            'ansible_become': False,
+                            'ansible_python_interpreter': sys.executable,
+                            'dingo_cache_base_dir': '/opt/dingo-cache',
+                            'dingo_cache_use_rdma': use_rdma,
+                        },
+                        'tasks': [{
+                            'name': 'Render dingo-cache systemd unit',
+                            'ansible.builtin.template': {
+                                'src': str(self.TEMPLATE),
+                                'dest': str(rendered),
+                            },
+                        }],
+                    }], sort_keys=False))
+                    result = subprocess.run(
+                        ['ansible-playbook', '-i', 'localhost,', str(play),
+                         '-e', 'ansible_python_interpreter=' + sys.executable],
+                        cwd=REPO,
+                        env=dict(os.environ, ANSIBLE_CONFIG=str(REPO / 'ansible.cfg')),
+                        capture_output=True, text=True, timeout=45,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    content = rendered.read_text()
+                    self.assert_shutdown_ordering(content)
+                    if use_rdma:
+                        self.assertIn('ExecStartPre=', content)
+                    else:
+                        self.assertNotIn('ExecStartPre=', content)
+
+
 if __name__ == '__main__':
     unittest.main()
